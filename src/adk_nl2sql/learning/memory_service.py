@@ -298,13 +298,15 @@ class SharedLearningMemoryService(BaseMemoryService):
         artifacts: Sequence[LearnedArtifact],
         *,
         app_name: str = "adk_nl2sql",
+        may_replace_shared: bool = False,
     ) -> list[LearnedArtifact]:
         """
         Stores or merges learned artifacts, auto-promoting corroborated candidates.
 
         Corroboration counts distinct `author_user_id`s across ingestions (one per artifact);
         an artifact's own `corroborating_users` list is not trusted. Callers must set the
-        author from an authenticated principal.
+        author from an authenticated principal. A shared template's SQL is only replaced
+        (and un-invalidated) when `may_replace_shared` is set (a steward) or it was retired.
         """
         await self._ensure_hydrated()
         promoted_or_shared: list[LearnedArtifact] = []
@@ -327,7 +329,9 @@ class SharedLearningMemoryService(BaseMemoryService):
                     and incoming.canonical_sql_ast
                     and incoming.canonical_sql_ast != target.canonical_sql_ast
                 )
-                if target.kind == ArtifactKind.VERIFIED_TEMPLATE and newer_verified_sql:
+                shared = target.scope in (ShareScope.TENANT_SHARED, ShareScope.PORTABLE_PLAYBOOK)
+                if (target.kind == ArtifactKind.VERIFIED_TEMPLATE and newer_verified_sql
+                        and (may_replace_shared or not shared or target.invalidated_at)):
                     # A newer verified SQL supersedes the old template; its track record restarts.
                     target.canonical_sql_ast = incoming.canonical_sql_ast
                     target.slot_bindings = dict(incoming.slot_bindings)

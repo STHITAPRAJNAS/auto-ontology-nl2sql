@@ -26,7 +26,7 @@ from .adapters.osi_yaml_adapter import OsiSemanticInterchangeAdapter
 from .agents.assistant import NL2SQLAssistant
 from .agents.runtime import EnterpriseNL2SQLAgentEngine
 from .models import AuthPrincipal, NL2SQLResponse
-from .operations import NL2SQLOperations, OperationError
+from .operations import STEWARD_ROLE, NL2SQLOperations, OperationError
 
 
 class AskRequest(BaseModel):
@@ -136,6 +136,9 @@ def create_app(
 
     @app.get("/v1/ontology/osi")
     async def export_osi(p: AuthPrincipal = Depends(caller)) -> dict[str, Any]:
+        # Full-catalog dump (all assets, filters, metrics): stewards only.
+        if STEWARD_ROLE not in p.roles:
+            raise HTTPException(status_code=403, detail=f"'{STEWARD_ROLE}' role required")
         return osi.export_dict()
 
     # ---- stewardship (data_steward role enforced in operations)

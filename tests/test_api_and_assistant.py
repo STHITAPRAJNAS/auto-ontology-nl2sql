@@ -83,6 +83,8 @@ async def test_auth_and_roles_enforced() -> None:
         # Analysts can't change shared state, whatever they put in the body.
         body = {"left": "sales.region_id", "right": "regions.region_id", "status": "deprecated"}
         assert (await c.post("/v1/joins/status", json=body, headers=ana)).status_code == 403
+        assert (await c.get("/v1/ontology/osi", headers=ana)).status_code == 403
+        assert (await c.get("/v1/ontology/osi", headers={"Authorization": "Bearer sam-key"})).status_code == 200
 
         sam = {"Authorization": "Bearer sam-key"}
         r = await c.post("/v1/joins/status", json=body, headers=sam)
@@ -177,3 +179,15 @@ async def test_row_filtered_callers_get_no_profiled_samples() -> None:
     north_only = ANALYST.model_copy(update={"row_filter_attributes": {"region_name": "North"}})
     filtered = ops.describe_table(north_only, "regions")
     assert all(c["sample_values"] == [] for c in filtered["columns"])
+
+
+async def test_analyst_teaching_is_quarantined_until_corroborated() -> None:
+    engine = await _engine()
+    async with await _client(engine) as c:
+        body = {"question": "How many sales rows", "sql": "SELECT COUNT(*) FROM sales", "note": "count every row"}
+        r = await c.post("/v1/teach", json=body, headers={"Authorization": "Bearer ana-key"})
+        assert r.status_code == 200, r.text
+    from adk_nl2sql import ShareScope
+
+    taught = [a for a in engine.memory.all_artifacts() if a.author_user_id == ANALYST.user_id]
+    assert taught and all(a.scope != ShareScope.TENANT_SHARED for a in taught)

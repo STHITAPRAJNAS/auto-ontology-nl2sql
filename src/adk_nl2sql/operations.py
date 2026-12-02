@@ -161,6 +161,7 @@ class NL2SQLOperations:
     ) -> dict[str, Any]:
         """Store a human-approved SQL answer. It is linted and executed first; SQL that fails
         either check is rejected instead of being remembered as 'verified'."""
+        steward = STEWARD_ROLE in principal.roles
         adapter = self.engine.registry.get(None)
         dialect = adapter.capabilities.sqlglot_dialect
         errors = [i for i in self.engine.linter.lint(sql, principal=principal, dialect=dialect)
@@ -176,7 +177,10 @@ class NL2SQLOperations:
                 raise OperationError(f"SQL failed to execute: {exc}") from exc
         learned = await self.engine.teach_feedback(
             question=question, principal=principal, accepted_sql=sql,
-            correction_note=note, dialect=dialect, verified_by_execution=True,  # executed above
+            # Analysts' teachings stay tenant candidates until another user corroborates them;
+            # a steward's executed SQL is trusted and shared at once.
+            correction_note=note, dialect=dialect, verified_by_execution=steward,
+            may_replace_shared=steward,
         )
         return {"learned": [a.artifact_id for a in learned]}
 

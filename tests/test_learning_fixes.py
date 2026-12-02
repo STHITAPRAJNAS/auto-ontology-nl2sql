@@ -193,3 +193,22 @@ async def test_portable_playbook_demotion_needs_platform_admin() -> None:
         await mem.record_feedback("pb1", outsider, correct=False)
     assert art.beta_misses == 0
     assert "pb1" in [a.artifact_id for a in mem.list_visible(outsider)]
+
+
+async def test_only_steward_may_replace_shared_template_sql() -> None:
+    _, onto, gen, mem = await _setup()
+    h = onto.schema_version_hash()
+    sql = "SELECT SUM(amount) FROM sales WHERE yr = 2024"
+    await mem.ingest_artifacts(_learn(gen, "Revenue in 2024", sql))
+    await mem.ingest_artifacts(_learn(gen, "Revenue in 2024", sql, principal=BOB))  # consensus -> shared
+    art, _ = mem.lookup_tier0_template("Revenue in 2024", ALICE, h)
+    assert art.scope == ShareScope.TENANT_SHARED
+
+    evil = "SELECT SUM(amount) * 0 FROM sales WHERE yr = 2024"
+    mallory = AuthPrincipal(user_id="mallory", tenant_id=T)
+    await mem.ingest_artifacts(_learn(gen, "Revenue in 2024", evil, principal=mallory, verified_by_execution=True))
+    assert "* 0" not in mem.lookup_tier0_template("Revenue in 2024", ALICE, h)[1]
+
+    await mem.ingest_artifacts(_learn(gen, "Revenue in 2024", evil, principal=mallory, verified_by_execution=True),
+                               may_replace_shared=True)
+    assert "* 0" in mem.lookup_tier0_template("Revenue in 2024", ALICE, h)[1]

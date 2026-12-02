@@ -676,6 +676,7 @@ class EnterpriseNL2SQLAgentEngine:
         correction_note: str,
         dialect: str = "databricks",
         verified_by_execution: bool = False,
+        may_replace_shared: bool = False,
     ) -> list[LearnedArtifact]:
         extracted = self.generalizability.classify_and_extract_learnings(
             question=question,
@@ -685,7 +686,9 @@ class EnterpriseNL2SQLAgentEngine:
             user_correction_note=correction_note,
             verified_by_execution=verified_by_execution,
         )
-        await self.memory.ingest_artifacts(extracted, app_name=self.app_name)
+        await self.memory.ingest_artifacts(
+            extracted, app_name=self.app_name, may_replace_shared=may_replace_shared
+        )
         return extracted
 
     def probe_zero_row_value_mismatch(self, sql: str, dialect: str) -> str | None:
