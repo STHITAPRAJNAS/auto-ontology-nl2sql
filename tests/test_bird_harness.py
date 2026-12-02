@@ -5,11 +5,11 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from demo_suites import build_bird_enterprise_dirty_suite
+from fake_llm import OntologyAwareDeterministicLlm
 
-from adk_nl2sql.agents import OntologyAwareDeterministicLlm
 from adk_nl2sql.evaluation import (
     BirdBenchmarkHarness,
-    build_bird_enterprise_dirty_suite,
     compute_bird_ex_and_soft_ex,
     compute_bird_r_ves_reward,
     compute_subgraph_recall,

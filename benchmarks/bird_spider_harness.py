@@ -7,11 +7,11 @@ import asyncio
 import json
 from pathlib import Path
 
+from demo_suites import build_bird_enterprise_dirty_suite, fetch_public_chinook_bird_suite
+
 from adk_nl2sql.evaluation import (
     BirdBenchmarkHarness,
-    build_bird_enterprise_dirty_suite,
     discover_cheapest_gemini_model,
-    fetch_public_chinook_bird_suite,
     load_bird_json_directory,
 )
 
@@ -43,16 +43,10 @@ async def run_cli_benchmark(args: argparse.Namespace) -> dict:
             items = items[: args.limit]
         suite_name = "bird_enterprise_dirty_sqlite"
 
-    if args.model == "deterministic":
-        selected_model = "auto"  # Uses OntologyAwareDeterministicLlm if no key set
-        from adk_nl2sql.agents import OntologyAwareDeterministicLlm
-
-        model_arg = OntologyAwareDeterministicLlm()
-    else:
-        selected_model = discover_cheapest_gemini_model(
-            None if args.model == "cheapest-gemini" else args.model
-        )
-        model_arg = selected_model
+    selected_model = discover_cheapest_gemini_model(
+        None if args.model == "cheapest-gemini" else args.model
+    )
+    model_arg = selected_model
 
     harness = BirdBenchmarkHarness(
         db_paths,
@@ -100,7 +94,7 @@ def main() -> None:
     parser.add_argument(
         "--model",
         default="cheapest-gemini",
-        help="Model ID ('cheapest-gemini', 'gemini-2.5-flash-lite', 'deterministic', etc.)",
+        help="Model ID ('cheapest-gemini', 'gemini-2.5-flash-lite', 'claude-haiku-5-5', etc.)",
     )
     parser.add_argument(
         "--protocol",

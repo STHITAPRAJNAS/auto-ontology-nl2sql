@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import httpx
 import pytest
+from fake_llm import OntologyAwareDeterministicLlm
 
 from adk_nl2sql import (
     AuthPrincipal,
@@ -16,7 +17,6 @@ from adk_nl2sql import (
     SnowflakeCortexAdapter,
     create_app,
 )
-from adk_nl2sql.agents import OntologyAwareDeterministicLlm
 
 
 async def _build_enterprise_multi_cloud_engine() -> EnterpriseNL2SQLAgentEngine:

@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 import sqlglot
+from demo_suites import build_bird_enterprise_dirty_suite, fetch_public_chinook_bird_suite
 from google.adk.agents import LlmAgent
 from google.adk.runners import Runner
 from google.adk.sessions import InMemorySessionService
@@ -40,9 +41,7 @@ from adk_nl2sql import (
     compute_bird_r_ves_reward,
 )
 from adk_nl2sql.evaluation import (
-    build_bird_enterprise_dirty_suite,
     discover_cheapest_gemini_model,
-    fetch_public_chinook_bird_suite,
 )
 
 

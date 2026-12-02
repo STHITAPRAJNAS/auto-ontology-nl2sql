@@ -197,7 +197,9 @@ class DatabricksUnityAdapter(DataPlatformPort):
         exported: dict[str, str] = {}
         by_source: dict[str, list[CanonicalMetric]] = {}
         for m in metrics:
-            src = m.source_assets[0] if m.source_assets else f"{self._default_catalog}.gold.fact_default"
+            if not m.source_assets:
+                raise ValueError(f"Metric {m.metric_id!r} has no source asset; cannot export it.")
+            src = m.source_assets[0]
             by_source.setdefault(src, []).append(m)
 
         for src_asset, group in by_source.items():

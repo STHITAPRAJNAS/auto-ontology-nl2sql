@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pytest
+from fake_llm import OntologyAwareDeterministicLlm
 
 from adk_nl2sql import (
     AuthPrincipal,
@@ -16,7 +17,6 @@ from adk_nl2sql import (
     OsiSemanticInterchangeAdapter,
     ProviderRegistry,
 )
-from adk_nl2sql.agents import OntologyAwareDeterministicLlm
 
 
 @pytest.mark.asyncio

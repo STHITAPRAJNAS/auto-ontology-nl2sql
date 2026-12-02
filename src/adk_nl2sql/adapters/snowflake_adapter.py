@@ -167,7 +167,9 @@ class SnowflakeCortexAdapter(DataPlatformPort):
         """Bi-directional Snowflake Cortex Analyst `semantic_model.yaml` export & import."""
         logical_tables: dict[str, dict[str, Any]] = {}
         for m in metrics:
-            src = m.source_assets[0] if m.source_assets else f"{self._database}.PUBLIC.FACT_DEFAULT"
+            if not m.source_assets:
+                raise ValueError(f"Metric {m.metric_id!r} has no source asset; cannot export it.")
+            src = m.source_assets[0]
             parts = (src.split(".") + ["PUBLIC", "FACT"])[:3]
             if src not in logical_tables:
                 logical_tables[src] = {

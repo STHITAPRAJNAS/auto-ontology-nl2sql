@@ -6,6 +6,7 @@ from collections.abc import AsyncGenerator
 
 import httpx
 import pytest
+from fake_llm import OntologyAwareDeterministicLlm
 from google.adk.models.base_llm import BaseLlm
 from google.adk.models.llm_request import LlmRequest
 from google.adk.models.llm_response import LlmResponse
@@ -18,7 +19,7 @@ from adk_nl2sql import (
     ProviderRegistry,
     create_app,
 )
-from adk_nl2sql.agents import EnterpriseNL2SQLAgentEngine, OntologyAwareDeterministicLlm
+from adk_nl2sql.agents import EnterpriseNL2SQLAgentEngine
 from adk_nl2sql.agents.assistant import NL2SQLAssistant
 from adk_nl2sql.operations import NL2SQLOperations
 

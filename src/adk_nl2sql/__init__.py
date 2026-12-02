@@ -13,7 +13,6 @@ from .adapters import (
 from .agents import (
     ContextGroundingAgent,
     EnterpriseNL2SQLAgentEngine,
-    OntologyAwareDeterministicLlm,
     SemanticExecutionCriticAgent,
     resolve_adk_model,
 )
@@ -22,7 +21,6 @@ from .evaluation import (
     BirdBenchmarkItem,
     BirdItemResult,
     BirdSuiteSummary,
-    build_bird_enterprise_dirty_suite,
     compute_bird_ex_and_soft_ex,
     compute_bird_r_ves_reward,
     compute_subgraph_recall,
@@ -99,7 +97,6 @@ __all__ = [
     "LineageEdge",
     "LinterIssue",
     "NL2SQLResponse",
-    "OntologyAwareDeterministicLlm",
     "OntologyCertStatus",
     "OsiSemanticInterchangeAdapter",
     "PhysicalAssetNode",
@@ -113,7 +110,6 @@ __all__ = [
     "SnowflakeCortexAdapter",
     "SubgraphRetrievalResult",
     "TableMetadata",
-    "build_bird_enterprise_dirty_suite",
     "compute_bird_ex_and_soft_ex",
     "compute_bird_r_ves_reward",
     "compute_subgraph_recall",
