@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import os
 from collections.abc import Sequence
 from typing import Any
 
@@ -23,20 +25,122 @@ from ..models import (
 from ..ontology.graph import tokenize
 from .generalizability import GeneralizabilityEngine, QuestionSkeleton
 
+MEMORY_DSN_ENV = "NL2SQL_MEMORY_DSN"
+# Matches the platform's pgvector columns (adk-memory-platform docs/sql/001_*.sql).
+EMBEDDING_DIM = 1536
+TENANT_ADMIN_ROLES = frozenset({"tenant_admin", "admin"})
+PLATFORM_ADMIN_ROLE = "platform_admin"
+# Roles whose single "wrong" vote retires a template (others need a second distinct user).
+FEEDBACK_AUTHORITY_ROLES = {"data_steward", "tenant_admin", "admin", PLATFORM_ADMIN_ROLE}
+
+
+def _import_platform() -> Any:
+    import pathlib
+    import sys
+
+    try:
+        import agentic_memory_sdk as ams  # type: ignore[import-not-found]
+    except ImportError:
+        sibling = pathlib.Path(__file__).resolve().parents[4] / "adk-memory-platform" / "src"
+        if sibling.exists() and str(sibling) not in sys.path:
+            sys.path.insert(0, str(sibling))
+        import agentic_memory_sdk as ams  # type: ignore[import-not-found]
+    return ams
+
+
+def default_embedding_adapter(dim: int = EMBEDDING_DIM) -> Any:
+    """Local sentence-transformers if installed, else the platform's deterministic hash embedder."""
+    ams = _import_platform()
+    try:
+        import sentence_transformers  # type: ignore[import-not-found]  # noqa: F401
+    except ImportError:
+        return ams.DeterministicHashEmbeddingAdapter(dim=dim)
+    return ams.LocalSentenceTransformerEmbeddingAdapter(target_dim=dim)
+
+
+class PlaybookArtifactStore:
+    """
+    Write-through persistence of `LearnedArtifact`s as adk-memory-platform Tier-3 playbooks.
+
+    One playbook row per artifact: `playbook_id = artifact_id`, `tenant_id = artifact.tenant_id`
+    (`"*"` for portable playbooks), `namespace = "nl2sql:{tenant_id}"` (outside the platform's
+    default read namespaces, so platform `search_memory` never surfaces private artifacts), and
+    the full artifact JSON in `workflow_steps[0]` (the source of truth on hydration).
+    """
+
+    def __init__(self, playbook_adapter: Any, embedder: Any, app_name: str = "adk_nl2sql_learning"):
+        self._playbooks = playbook_adapter
+        self._embedder = embedder
+        self.app_name = app_name
+
+    async def init_schema(self) -> None:
+        from agentic_memory_sdk.adapters.postgres_unified import (  # type: ignore[import-not-found]
+            PostgresPlaybookAdapter,
+        )
+
+        await PostgresPlaybookAdapter.init_schema(self._playbooks, embedding_dim=EMBEDDING_DIM)
+
+    async def save(self, art: LearnedArtifact) -> None:
+        ams = _import_platform()
+        await self._playbooks.upsert_playbook(
+            ams.PlaybookRecord(
+                playbook_id=art.artifact_id,
+                tenant_id=art.tenant_id,
+                namespace=f"nl2sql:{art.tenant_id}",
+                app_name=self.app_name,
+                # Unique intent: the platform merges rows that share a trigger_intent.
+                trigger_intent=art.artifact_id,
+                workflow_steps=[art.model_dump_json()],
+                resolution_summary=f"{art.title}: {art.rule_instruction}",
+                embedding=await self._embedder.embed(f"{art.trigger_skeleton} {art.rule_instruction}"),
+            )
+        )
+
+    # shortcut: the platform's PlaybookStoreAdapter port has no delete/list, so these two use
+    # its pool directly; move them into the platform port when it grows those methods.
+    async def delete(self, art: LearnedArtifact) -> None:
+        pool = await self._playbooks._get_pool()
+        async with pool.acquire() as conn:
+            await conn.execute(
+                "DELETE FROM platform_playbooks"
+                " WHERE tenant_id = $1 AND playbook_id = $2 AND app_name = $3",
+                art.tenant_id,
+                art.artifact_id,
+                self.app_name,
+            )
+
+    async def load_all(self) -> list[LearnedArtifact]:
+        pool = await self._playbooks._get_pool()
+        async with pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT workflow_steps FROM platform_playbooks WHERE app_name = $1", self.app_name
+            )
+        out: list[LearnedArtifact] = []
+        for r in rows:
+            steps = json.loads(r["workflow_steps"])
+            if steps:
+                out.append(LearnedArtifact.model_validate_json(steps[0]))
+        return out
+
+    async def close(self) -> None:
+        await self._playbooks.close()
+
 
 class SharedLearningMemoryService(BaseMemoryService):
     """
-    Native Google ADK 2.15+ `BaseMemoryService` optimized for low-latency (<1ms) NL2SQL retrieval
-    and safe automatic cross-user / cross-provider knowledge sharing:
-      - O(1) Skeleton Template Index for LLM-free Tier-0 execution (`< 10ms` total turn time!).
+    Native Google ADK 2.15+ `BaseMemoryService` optimized for low-latency NL2SQL retrieval
+    and safe cross-user / cross-provider knowledge sharing:
+      - Skeleton-keyed template index for LLM-free Tier-0 execution.
       - Scope-enforced retrieval combining:
           1. `PRIVATE_USER` (`user:{tenant}:{user_id}`)
           2. `TENANT_SHARED` (`domain:{tenant}:shared`)
           3. `PORTABLE_PLAYBOOK` (`global:portable_playbooks`)
-      - Automatic multi-user consensus promotion (`k >= consensus_threshold` distinct users ->
-        `TENANT_CANDIDATE` auto-graduates to `TENANT_SHARED`!).
-      - Optional bridge (`composite_bridge`) syncing into `agentic-composite-memory` when deployed
-        as part of a multi-agent enterprise ADK fabric.
+      - Multi-user consensus promotion: `TENANT_CANDIDATE` graduates to `TENANT_SHARED` once
+        `consensus_threshold` distinct authoring principals ingested it.
+      - Hit/miss feedback (`record_feedback`) demotes and invalidates wrong artifacts.
+      - Optional Postgres persistence (`artifact_store`) through adk-memory-platform playbooks:
+        the in-process indexes are a cache hydrated on startup and written through on change.
+      - Optional `composite_bridge` (`CompositeMemoryService`) for ADK session memory.
     """
 
     def __init__(
@@ -45,14 +149,19 @@ class SharedLearningMemoryService(BaseMemoryService):
         *,
         consensus_threshold: int = 2,
         composite_bridge: BaseMemoryService | None = None,
+        artifact_store: PlaybookArtifactStore | None = None,
     ) -> None:
         self._gen = generalizability_engine
         self._consensus_threshold = max(1, consensus_threshold)
         self._composite_bridge = composite_bridge
+        self._store = artifact_store
+        self._hydrated = artifact_store is None
 
         self._artifacts: dict[str, LearnedArtifact] = {}
-        # Fast O(1) lookup: (tenant_id, trigger_skeleton) -> artifact_id
+        # (tenant_id, trigger_skeleton) -> artifact_id of the active shared template
         self._template_index: dict[tuple[str, str], str] = {}
+        # (tenant_id, user_id) -> active PRIVATE_USER artifact ids
+        self._private_index: dict[tuple[str, str], set[str]] = {}
         # Raw ADK conversational events store for standard ADK BaseMemoryService compliance
         self._raw_entries: list[tuple[str, str, MemoryEntry]] = []
 
@@ -63,40 +172,125 @@ class SharedLearningMemoryService(BaseMemoryService):
         *,
         tenant_id: str = "default_enterprise",
         consensus_threshold: int = 2,
+        dsn: str | None = None,
     ) -> SharedLearningMemoryService:
         """
-        Instantiates `SharedLearningMemoryService` bridged live to `agentic-composite-memory`
-        (`CompositeMemoryService` 3-Tier Episodic + Bi-Temporal Graph + Playbook store).
+        Bridges to adk-memory-platform's `CompositeMemoryService`. With a DSN (argument or env
+        `NL2SQL_MEMORY_DSN`) it uses the Postgres + pgvector stack and persists learned artifacts
+        as playbooks (hydrated lazily on the first async call; use `create()` to hydrate eagerly).
+        Without a DSN it bridges to the platform's in-memory adapter and persists nothing.
         """
-        import pathlib
-        import sys
+        ams = _import_platform()
+        dsn = dsn or os.environ.get(MEMORY_DSN_ENV)
+        if not dsn:
+            unified = ams.InMemoryUnifiedAdapter()
+            bridge = ams.CompositeMemoryService(
+                registry_adapter=unified,
+                seed_store_adapter=unified,
+                graph_adapter=unified,
+                embedding_adapter=ams.DeterministicHashEmbeddingAdapter(),
+                extractor_adapter=ams.RuleBasedMockExtractorAdapter(),
+                default_tenant_id=tenant_id,
+                playbook_adapter=unified,
+            )
+            return cls(
+                generalizability_engine,
+                consensus_threshold=consensus_threshold,
+                composite_bridge=bridge,
+            )
 
-        try:
-            import agentic_memory_sdk as ams  # type: ignore[import-not-found]
-        except ImportError:
-            sibling = pathlib.Path(__file__).resolve().parents[4] / "adk-memory-platform" / "src"
-            if sibling.exists() and str(sibling) not in sys.path:
-                sys.path.insert(0, str(sibling))
-            import agentic_memory_sdk as ams  # type: ignore[import-not-found]
-
-        unified = ams.InMemoryUnifiedAdapter()
-        bridge = ams.CompositeMemoryService(
-            registry_adapter=unified,
-            seed_store_adapter=unified,
-            graph_adapter=unified,
-            embedding_adapter=ams.DeterministicHashEmbeddingAdapter(),
+        bridge = ams.CompositeMemoryService.from_postgres_stack(
+            dsn,
+            embedding_adapter=default_embedding_adapter(),
             extractor_adapter=ams.RuleBasedMockExtractorAdapter(),
             default_tenant_id=tenant_id,
-            playbook_adapter=unified,
         )
         return cls(
             generalizability_engine,
             consensus_threshold=consensus_threshold,
             composite_bridge=bridge,
+            artifact_store=PlaybookArtifactStore(bridge.playbook_adapter, bridge.embedder),
         )
 
+    @classmethod
+    async def create(
+        cls,
+        generalizability_engine: GeneralizabilityEngine,
+        *,
+        dsn: str | None = None,
+        tenant_id: str = "default_enterprise",
+        consensus_threshold: int = 2,
+    ) -> SharedLearningMemoryService:
+        """Startup factory: Postgres-backed and hydrated when a DSN (or env) is set, else in-memory."""
+        if not (dsn or os.environ.get(MEMORY_DSN_ENV)):
+            return cls(generalizability_engine, consensus_threshold=consensus_threshold)
+        svc = cls.create_with_composite_platform(
+            generalizability_engine,
+            tenant_id=tenant_id,
+            consensus_threshold=consensus_threshold,
+            dsn=dsn,
+        )
+        await svc.hydrate()
+        return svc
+
+    async def hydrate(self) -> None:
+        """Loads every persisted artifact into the in-process cache (call once at startup)."""
+        if self._store is None:
+            return
+        await self._store.init_schema()
+        for art in await self._store.load_all():
+            self._artifacts[art.artifact_id] = art
+            self._reindex(art)
+        self._hydrated = True
+
+    async def close(self) -> None:
+        if self._store is not None:
+            await self._store.close()
+
+    async def _ensure_hydrated(self) -> None:
+        if not self._hydrated:
+            await self.hydrate()
+
     # ------------------------------------------------------------------
-    # Sharable NL2SQL Artifact API (Sub-Millisecond Hot Path)
+    # Index + persistence helpers
+    # ------------------------------------------------------------------
+
+    def _reindex(self, art: LearnedArtifact) -> None:
+        active = art.invalidated_at is None
+        key = (art.tenant_id, art.trigger_skeleton)
+        if art.kind == ArtifactKind.VERIFIED_TEMPLATE:
+            if active and art.scope == ShareScope.TENANT_SHARED:
+                self._template_index[key] = art.artifact_id
+            elif self._template_index.get(key) == art.artifact_id:
+                del self._template_index[key]
+        private = self._private_index.setdefault((art.tenant_id, art.author_user_id), set())
+        if active and art.scope == ShareScope.PRIVATE_USER:
+            private.add(art.artifact_id)
+        else:
+            private.discard(art.artifact_id)
+
+    async def save_artifact(self, art: LearnedArtifact) -> None:
+        """Re-indexes a (possibly mutated) artifact and writes it through to the store."""
+        self._reindex(art)
+        if self._store is not None:
+            await self._store.save(art)
+
+    @staticmethod
+    def _visible(art: LearnedArtifact, principal: AuthPrincipal) -> bool:
+        if art.scope == ShareScope.PRIVATE_USER:
+            return art.tenant_id == principal.tenant_id and art.author_user_id == principal.user_id
+        if art.scope == ShareScope.TENANT_CANDIDATE:
+            # Quarantined candidate is only visible to its corroborating authors until promoted
+            return (
+                art.tenant_id == principal.tenant_id
+                and principal.user_id in art.corroborating_users
+            )
+        if art.scope == ShareScope.TENANT_SHARED:
+            return art.tenant_id == principal.tenant_id
+        return True  # PORTABLE_PLAYBOOK: de-identified structural pattern
+
+    # ------------------------------------------------------------------
+    # Sharable NL2SQL Artifact API
     # ------------------------------------------------------------------
 
     async def ingest_artifacts(
@@ -105,47 +299,130 @@ class SharedLearningMemoryService(BaseMemoryService):
         *,
         app_name: str = "adk_nl2sql",
     ) -> list[LearnedArtifact]:
-        """Stores or merges learned artifacts, auto-promoting corroborated candidates."""
+        """
+        Stores or merges learned artifacts, auto-promoting corroborated candidates.
+
+        Corroboration counts distinct `author_user_id`s across ingestions (one per artifact);
+        an artifact's own `corroborating_users` list is not trusted. Callers must set the
+        author from an authenticated principal.
+        """
+        await self._ensure_hydrated()
         promoted_or_shared: list[LearnedArtifact] = []
 
-        for art in artifacts:
-            existing = self._artifacts.get(art.artifact_id)
-            if existing is not None:
-                existing.alpha_hits += 1
-                for u in art.corroborating_users:
-                    if u not in existing.corroborating_users:
-                        existing.corroborating_users.append(u)
-                # Multi-user consensus auto-promotion: if >= k distinct analysts teach the same rule!
-                if (
-                    existing.scope == ShareScope.TENANT_CANDIDATE
-                    and len(existing.corroborating_users) >= self._consensus_threshold
-                ):
-                    existing.scope = ShareScope.TENANT_SHARED
-                    promoted_or_shared.append(existing)
-                target = existing
-            else:
-                if (
-                    art.scope == ShareScope.TENANT_CANDIDATE
-                    and len(art.corroborating_users) >= self._consensus_threshold
-                ):
-                    art.scope = ShareScope.TENANT_SHARED
-                self._artifacts[art.artifact_id] = art
-                target = art
+        for incoming in artifacts:
+            existing = self._artifacts.get(incoming.artifact_id)
+            if existing is None:
+                target = incoming.model_copy(
+                    update={"corroborating_users": [incoming.author_user_id]}
+                )
+                self._artifacts[target.artifact_id] = target
                 if target.scope in (ShareScope.TENANT_SHARED, ShareScope.PORTABLE_PLAYBOOK):
                     promoted_or_shared.append(target)
+            else:
+                target = existing
+                if incoming.author_user_id not in target.corroborating_users:
+                    target.corroborating_users.append(incoming.author_user_id)
+                newer_verified_sql = (
+                    incoming.verified_by_execution
+                    and incoming.canonical_sql_ast
+                    and incoming.canonical_sql_ast != target.canonical_sql_ast
+                )
+                if target.kind == ArtifactKind.VERIFIED_TEMPLATE and newer_verified_sql:
+                    # A newer verified SQL supersedes the old template; its track record restarts.
+                    target.canonical_sql_ast = incoming.canonical_sql_ast
+                    target.slot_bindings = dict(incoming.slot_bindings)
+                    target.referenced_columns = list(incoming.referenced_columns)
+                    target.schema_version_hash = incoming.schema_version_hash
+                    target.alpha_hits = incoming.alpha_hits
+                    target.beta_misses = 0
+                    target.invalidated_at = None
+                else:
+                    target.alpha_hits += 1
+                if incoming.verified_by_execution:
+                    target.verified_by_execution = True
 
             if (
-                target.kind == ArtifactKind.VERIFIED_TEMPLATE
-                and target.scope == ShareScope.TENANT_SHARED
-                and target.invalidated_at is None
+                target.scope == ShareScope.TENANT_CANDIDATE
+                and len(target.corroborating_users) >= self._consensus_threshold
             ):
-                self._template_index[(target.tenant_id, target.trigger_skeleton)] = target.artifact_id
+                target.scope = ShareScope.TENANT_SHARED
+                promoted_or_shared.append(target)
 
-            # Mirror into external `agentic-composite-memory` service if bridged!
-            if self._composite_bridge is not None:
-                await self._mirror_to_composite_bridge(app_name, target)
+            await self.save_artifact(target)
 
         return promoted_or_shared
+
+    async def record_feedback(
+        self,
+        artifact_id: str,
+        principal: AuthPrincipal,
+        *,
+        correct: bool,
+        invalidate_at_or_below: float = 0.5,
+    ) -> LearnedArtifact | None:
+        """
+        Records a hit (`correct=True`) or miss (user marked the answer wrong, critic rejected a
+        served template). A single miss drops a fresh template below the Tier-0 reliability
+        floor (demotion); once misses reach hits it is invalidated and never served again.
+        Returns the updated artifact, or `None` if it does not exist / is not visible.
+        """
+        await self._ensure_hydrated()
+        art = self._artifacts.get(artifact_id)
+        if art is None or not self._visible(art, principal):
+            return None
+        # Playbooks are shared across tenants: one tenant's users may not demote them.
+        if (
+            not correct
+            and art.scope == ShareScope.PORTABLE_PLAYBOOK
+            and PLATFORM_ADMIN_ROLE not in principal.roles
+        ):
+            raise PermissionError("only a platform admin can mark a portable playbook wrong")
+        voter = f"{principal.tenant_id}:{principal.user_id}"
+        if voter in art.feedback_by:
+            return art  # one vote per user, so one user can't retire a shared template alone
+        art.feedback_by.append(voter)
+        if correct:
+            art.alpha_hits += 1
+        else:
+            art.beta_misses += 1
+            authority = bool(set(principal.roles) & FEEDBACK_AUTHORITY_ROLES)
+            if (
+                art.reliability <= invalidate_at_or_below
+                and art.invalidated_at is None
+                and (art.beta_misses >= 2 or authority)
+            ):
+                art.invalidated_at = utc_now_iso()
+        await self.save_artifact(art)
+        return art
+
+    def list_visible(self, principal: AuthPrincipal) -> list[LearnedArtifact]:
+        """Artifacts this caller may see (same rule as retrieval and feedback)."""
+        return [a for a in self._artifacts.values() if self._visible(a, principal)]
+
+    async def delete_artifact(self, artifact_id: str, principal: AuthPrincipal) -> bool:
+        """
+        Deletes an artifact. Only its author (same tenant) or a tenant admin may delete;
+        portable playbooks only by a platform admin. Raises `PermissionError` otherwise.
+        """
+        await self._ensure_hydrated()
+        art = self._artifacts.get(artifact_id)
+        if art is None:
+            return False
+        roles = set(principal.roles)
+        if art.scope == ShareScope.PORTABLE_PLAYBOOK:
+            allowed = PLATFORM_ADMIN_ROLE in roles
+        else:
+            allowed = art.tenant_id == principal.tenant_id and (
+                art.author_user_id == principal.user_id or bool(roles & TENANT_ADMIN_ROLES)
+            )
+        if not allowed:
+            raise PermissionError(f"{principal.user_id} may not delete artifact {artifact_id}")
+        del self._artifacts[artifact_id]
+        art.invalidated_at = art.invalidated_at or utc_now_iso()
+        self._reindex(art)  # inactive -> drops it from both indexes
+        if self._store is not None:
+            await self._store.delete(art)
+        return True
 
     def lookup_tier0_template(
         self,
@@ -156,20 +433,16 @@ class SharedLearningMemoryService(BaseMemoryService):
         min_reliability: float = 0.85,
     ) -> tuple[LearnedArtifact, str] | None:
         """
-        O(1) Tier-0 Skeleton Template lookup (<1ms).
+        Tier-0 skeleton template lookup: dict lookups keyed by skeleton and by the caller's
+        private rules (no scan over all artifacts).
         Returns `(template_artifact, bound_canonical_sql)` if a verified, non-stale tenant template
         matches the incoming question's masked skeleton AND user has zero overriding private rules.
         """
         # If user has a conflicting private preference matching this query, skip shared template cache
-        for art in self._artifacts.values():
-            if (
-                art.scope == ShareScope.PRIVATE_USER
-                and art.tenant_id == principal.tenant_id
-                and art.author_user_id == principal.user_id
-                and art.invalidated_at is None
-            ):
-                if set(tokenize(art.trigger_skeleton)) & set(tokenize(question)):
-                    return None
+        q_tokens = set(tokenize(question))
+        for pid in self._private_index.get((principal.tenant_id, principal.user_id), ()):
+            if set(tokenize(self._artifacts[pid].trigger_skeleton)) & q_tokens:
+                return None
 
         q_skel: QuestionSkeleton = self._gen.extract_question_skeleton(
             question, value_matches=value_matches
@@ -212,25 +485,8 @@ class SharedLearningMemoryService(BaseMemoryService):
         template_exemplars: list[tuple[float, LearnedArtifact]] = []
 
         for art in self._artifacts.values():
-            if art.invalidated_at is not None:
+            if art.invalidated_at is not None or not self._visible(art, principal):
                 continue
-
-            # Enforce strict visibility boundaries!
-            if art.scope == ShareScope.PRIVATE_USER:
-                if art.tenant_id != principal.tenant_id or art.author_user_id != principal.user_id:
-                    continue
-            elif art.scope == ShareScope.TENANT_CANDIDATE:
-                # Quarantined candidate is only visible to its corroborating authors until promoted!
-                if (
-                    art.tenant_id != principal.tenant_id
-                    or principal.user_id not in art.corroborating_users
-                ):
-                    continue
-            elif art.scope == ShareScope.TENANT_SHARED:
-                if art.tenant_id != principal.tenant_id:
-                    continue
-            elif art.scope == ShareScope.PORTABLE_PLAYBOOK:
-                pass  # De-identified structural AST pattern is globally sharable!
 
             art_tokens = set(tokenize(f"{art.title} {art.trigger_skeleton} {art.rule_instruction}"))
             token_overlap = len(q_tokens & art_tokens)
@@ -341,7 +597,12 @@ class SharedLearningMemoryService(BaseMemoryService):
         user_id: str,
         query: str,
     ) -> SearchMemoryResponse:
-        principal = AuthPrincipal(user_id=user_id)
+        await self._ensure_hydrated()
+        # The assistant keys ADK users as "tenant:user" so memory stays tenant-scoped.
+        tenant, _, uid = user_id.rpartition(":")
+        principal = (
+            AuthPrincipal(user_id=uid, tenant_id=tenant) if tenant else AuthPrincipal(user_id=user_id)
+        )
         learned = self.retrieve_applicable_learnings(query, principal)
         memories: list[MemoryEntry] = [
             MemoryEntry(
@@ -361,6 +622,14 @@ class SharedLearningMemoryService(BaseMemoryService):
             for art in learned
         ]
 
+        if self._composite_bridge is not None:
+            # The platform holds the session memory when bridged (Postgres when configured)
+            bridged = await self._composite_bridge.search_memory(
+                app_name=app_name, user_id=user_id, query=query
+            )
+            memories.extend(bridged.memories)
+            return SearchMemoryResponse(memories=memories[:10])
+
         q_tokens = set(tokenize(query))
         for r_app, r_uid, entry in self._raw_entries:
             if r_app == app_name and r_uid == user_id and entry.content and entry.content.parts:
@@ -378,48 +647,11 @@ class SharedLearningMemoryService(BaseMemoryService):
         memory_id: str,
     ) -> None:
         if memory_id in self._artifacts:
-            art = self._artifacts[memory_id]
-            if art.author_user_id == user_id or art.scope == ShareScope.PRIVATE_USER:
-                del self._artifacts[memory_id]
+            # ADK passes a bare user_id: treated as a default-tenant principal (no admin roles),
+            # so only the artifact's own author can delete through this path.
+            await self.delete_artifact(memory_id, AuthPrincipal(user_id=user_id))
         self._raw_entries = [
             (a, u, e)
             for (a, u, e) in self._raw_entries
             if not (a == app_name and u == user_id and e.id == memory_id)
         ]
-
-    async def _mirror_to_composite_bridge(self, app_name: str, art: LearnedArtifact) -> None:
-        if self._composite_bridge is None:
-            return
-        cognitive_map = {
-            ArtifactKind.USER_PREFERENCE: "p:UserPreference",
-            ArtifactKind.GRAIN_JOIN_RULE: "p:EpisodicLesson",
-            ArtifactKind.VALUE_MAPPING: "p:EpisodicLesson",
-            ArtifactKind.METRIC_FILTER_RULE: "p:CandidateConcept"
-            if art.scope == ShareScope.TENANT_CANDIDATE
-            else "p:PolicyGuardrail",
-            ArtifactKind.PORTABLE_AST_PLAYBOOK: "p:EpisodicLesson",
-            ArtifactKind.VERIFIED_TEMPLATE: "p:EpisodicLesson",
-        }
-        target_uid = (
-            art.author_user_id if art.scope == ShareScope.PRIVATE_USER else f"shared:{art.tenant_id}"
-        )
-        entry = MemoryEntry(
-            id=art.artifact_id,
-            author=art.author_user_id,
-            timestamp=art.created_at,
-            content=types.Content(
-                role="user",
-                parts=[types.Part(text=f"{art.title}: {art.rule_instruction}")],
-            ),
-            custom_metadata={
-                "tenant_id": art.tenant_id,
-                "cognitive_class": cognitive_map.get(art.kind, "p:EpisodicLesson"),
-                "share_scope": art.scope.value,
-                "canonical_sql_ast": art.canonical_sql_ast or "",
-            },
-        )
-        await self._composite_bridge.add_memory(
-            app_name=app_name,
-            user_id=target_uid,
-            memories=[entry],
-        )

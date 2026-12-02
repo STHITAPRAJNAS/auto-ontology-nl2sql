@@ -406,6 +406,16 @@ class OntologyAwareDeterministicLlm(BaseLlm):
         return out
 
 
+def anthropic_client():
+    """AsyncAnthropic with benchmark-grade retries; adds the workspace header for org-level keys."""
+    from anthropic import AsyncAnthropic
+
+    ws = os.environ.get("ANTHROPIC_WORKSPACE_ID")
+    return AsyncAnthropic(
+        max_retries=8, default_headers={"anthropic-workspace-id": ws} if ws else None
+    )
+
+
 def resolve_adk_model(model: str | BaseLlm | None = None) -> str | BaseLlm:
     """
     Returns a live Gemini / LiteLLM model handle when configured, or falls back cleanly to
@@ -413,8 +423,19 @@ def resolve_adk_model(model: str | BaseLlm | None = None) -> str | BaseLlm:
     """
     if isinstance(model, BaseLlm):
         return model
+    if (not model or model == "auto") and os.environ.get("ANTHROPIC_API_KEY"):
+        model = os.environ.get("ADK_NL2SQL_MODEL", "claude-opus-5-5")
+    if model and model.startswith("claude-"):
+        from google.adk.models.anthropic_llm import AnthropicLlm
+
+        # Benchmarks fire hundreds of calls; ride out 429s instead of scoring them as wrong answers.
+        return AnthropicLlm(model=model, max_tokens=16000, client=anthropic_client())
     if model and model != "auto":
         return model
     if os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY"):
         return os.environ.get("ADK_NL2SQL_MODEL", "gemini-2.5-flash")
-    return OntologyAwareDeterministicLlm()
+    # No silent fallback to the rule-based test double: it returns confident nonsense on real data.
+    raise RuntimeError(
+        "No LLM configured: set ANTHROPIC_API_KEY (or ANTHROPIC_KEY_FILE) or GOOGLE_API_KEY, "
+        "or pass model=... explicitly (tests use OntologyAwareDeterministicLlm)."
+    )

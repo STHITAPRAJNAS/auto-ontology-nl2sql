@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 from dataclasses import dataclass
 
@@ -12,7 +13,9 @@ import sqlglot.expressions as exp
 
 from ..models import AuthPrincipal
 from .base import ProviderRegistry
-from .duckdb_adapter import DuckDBAdapter
+from .duckdb_adapter import DuckDBAdapter, is_truncated, mark_truncated
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -57,10 +60,15 @@ class FederatedQueryExecutor:
         sql: str,
         principal: AuthPrincipal,
         source_dialect: str | None = None,
-        pushdown_row_limit: int = 50_000,
-        final_row_limit: int = 500,
+        pushdown_row_limit: int | None = 50_000,
+        final_row_limit: int | None = 500,
     ) -> tuple[pa.Table, list[str]]:
-        """Runs single-provider SQL directly or cross-provider SQL via parallel Arrow pushdown + DuckDB."""
+        """
+        Runs single-provider SQL directly or cross-provider SQL via parallel Arrow pushdown + DuckDB.
+        Limits are configurable (None = unbounded). Truncation is never silent: the returned table
+        is flagged (`adapters.duckdb_adapter.is_truncated(tbl)`). If any pushdown input was capped,
+        the federated join/aggregate ran on partial data, so the result is flagged truncated too.
+        """
         table_providers = self.detect_providers_in_sql(sql, read_dialect=source_dialect)
         unique_providers = sorted(set(table_providers.values()))
 
@@ -102,6 +110,13 @@ class FederatedQueryExecutor:
             return plan.alias_view_name, arrow_tbl
 
         fetched = await asyncio.gather(*(_fetch_one(p) for p in subplans.values()))
+        partial_inputs = [name for name, tbl in fetched if is_truncated(tbl)]
+        if partial_inputs:
+            logger.warning(
+                "Federated pushdown hit pushdown_row_limit=%s for %s; result is incomplete",
+                pushdown_row_limit,
+                partial_inputs,
+            )
 
         ephemeral_duck = DuckDBAdapter(provider_id="ephemeral_federation")
         for view_name, arrow_tbl in fetched:
@@ -123,4 +138,6 @@ class FederatedQueryExecutor:
             principal=principal,
             row_limit=final_row_limit,
         )
+        if partial_inputs:
+            final_arrow = mark_truncated(final_arrow, True)
         return final_arrow, unique_providers

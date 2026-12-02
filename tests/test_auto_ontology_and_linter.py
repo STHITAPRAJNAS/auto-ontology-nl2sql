@@ -5,11 +5,13 @@ from __future__ import annotations
 import time
 
 import pytest
+
 from adk_nl2sql import (
     AuthPrincipal,
     AutoOntologyInducer,
     DeterministicSqlAstLinter,
     DuckDBAdapter,
+    EnterpriseOntologyGraph,
     HistoricalQueryEvent,
     JoinCardinality,
     LineageEdge,
@@ -22,10 +24,10 @@ async def test_auto_ontology_induction_80_table_pruning_and_fanout_linter() -> N
     duck = DuckDBAdapter(provider_id="databricks_uc")
     duck.execute_ddl(
         """
-        CREATE TABLE dim_customers (customer_id INT, customer_name VARCHAR, region_code VARCHAR);
+        CREATE TABLE dim_customers (customer_id INT PRIMARY KEY, customer_name VARCHAR, region_code VARCHAR);
         INSERT INTO dim_customers VALUES (1, 'Alpha', 'EU_MEA'), (2, 'Beta', 'NA');
 
-        CREATE TABLE fact_orders (order_id INT, customer_id INT, order_date DATE, net_amount DOUBLE, is_deleted BOOLEAN);
+        CREATE TABLE fact_orders (order_id INT PRIMARY KEY, customer_id INT, order_date DATE, net_amount DOUBLE, is_deleted BOOLEAN);
         INSERT INTO fact_orders VALUES
             (10, 1, '2026-01-10', 1000.0, FALSE),
             (11, 2, '2026-01-12', 2000.0, FALSE),
@@ -72,7 +74,10 @@ async def test_auto_ontology_induction_80_table_pruning_and_fanout_linter() -> N
     registry = ProviderRegistry()
     registry.register(duck, is_default=True)
 
-    ontology = await AutoOntologyInducer(registry).induce()
+    # Business vocabulary is configuration, not code.
+    ontology = await AutoOntologyInducer(registry).induce(
+        EnterpriseOntologyGraph(value_synonyms={"emea": ["eu_mea"]})
+    )
     assert len(ontology.assets) == 81
 
     # Verify mandatory soft-delete filter was automatically mined from QUERY_HISTORY!

@@ -59,6 +59,7 @@ async def run_cli_benchmark(args: argparse.Namespace) -> dict:
         model=model_arg,
         max_subgraph_tables=args.max_tables,
         max_loop_iterations=args.max_iterations,
+        progress_jsonl=args.progress_jsonl,
     )
 
     output: dict = {"suite": suite_name, "selected_model": selected_model, "protocols": {}}
@@ -112,6 +113,7 @@ def main() -> None:
     parser.add_argument("--max-iterations", type=int, default=3)
     parser.add_argument("--verbose-items", action="store_true")
     parser.add_argument("--out-json", default=None)
+    parser.add_argument("--progress-jsonl", default=None, help="Append each scored item here as it finishes.")
 
     args = parser.parse_args()
     asyncio.run(run_cli_benchmark(args))

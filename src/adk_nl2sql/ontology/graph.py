@@ -1,10 +1,11 @@
-"""4-Tier Semantic Ontology Graph with <3ms Personalized PageRank & Steiner Join-Tree Pruning."""
+"""4-Tier Semantic Ontology Graph with Personalized PageRank seeding and shortest-path join pruning."""
 
 from __future__ import annotations
 
 import hashlib
 import json
 import re
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 
 import networkx as nx
@@ -38,19 +39,6 @@ _STOPWORDS = frozenset(
     }
 )
 
-# Common enterprise regional / tier / status code synonyms resolved in <1ms before SQL generation
-_BUILTIN_VALUE_SYNONYMS: dict[str, tuple[str, ...]] = {
-    "emea": ("eu_mea", "europe_middle_east_africa", "emea"),
-    "north america": ("na", "amer", "north_america", "us_ca"),
-    "apac": ("apj", "asia_pacific", "apac"),
-    "latam": ("la", "latin_america", "latam"),
-    "enterprise segment": ("ent", "enterprise", "tier_1_ent"),
-    "enterprise tier": ("ent", "enterprise", "tier_1_ent"),
-    "smb": ("smb", "small_business"),
-    "mid market": ("mm", "mid_market"),
-}
-
-
 def tokenize(text: str) -> list[str]:
     return [
         t.lower()
@@ -70,6 +58,16 @@ class SubgraphRetrievalResult:
     ambiguous_metrics: list[CanonicalMetric] = field(default_factory=list)
     column_sketches: dict[tuple[str, str], ColumnValueSketch] = field(default_factory=dict)
     subgraph_confidence: float = 0.95
+
+    @staticmethod
+    def _fmt_ident(name: str) -> str:
+        reserved = {
+            "order", "group", "user", "match", "transaction", "select", "from",
+            "where", "table", "index", "primary", "key", "check", "default", "case",
+        }
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) or name.lower() in reserved:
+            return f'"{name}"'
+        return name
 
     def format_prompt_context(self) -> str:
         """Renders a compact, high-signal schema + sample-values + ontology prompt block."""
@@ -96,10 +94,11 @@ class SubgraphRetrievalResult:
                         elif sk.min_value is not None and sk.max_value is not None:
                             sample_str = f" {{range: {sk.min_value}..{sk.max_value}}}"
                     flag_str = f" [{'/'.join(flags)}]" if flags else ""
-                    cols_desc.append(f"{c.name}:{c.data_type}{flag_str}{sample_str}")
+                    cols_desc.append(f"{self._fmt_ident(c.name)}:{c.data_type}{flag_str}{sample_str}")
                 mand = f" | MANDATORY WHERE: {' AND '.join(a.mandatory_filters)}" if a.mandatory_filters else ""
+                fmt_fqn = ".".join(self._fmt_ident(p) for p in a.asset_fqn.split("."))
                 lines.append(
-                    f"- {a.asset_fqn} (provider={a.provider_id}, tier={a.tier.value}){mand}\n"
+                    f"- {fmt_fqn} (provider={a.provider_id}, tier={a.tier.value}){mand}\n"
                     f"  Columns: {', '.join(cols_desc)}"
                 )
 
@@ -109,8 +108,10 @@ class SubgraphRetrievalResult:
                 warn = ""
                 if e.cardinality in (JoinCardinality.ONE_TO_MANY, JoinCardinality.MANY_TO_MANY):
                     warn = " [WARNING: FAN-OUT EDGE - pre-aggregate right/child table in a CTE before SUM/AVG!]"
+                la_fmt = ".".join(self._fmt_ident(p) for p in e.left_asset.split("."))
+                ra_fmt = ".".join(self._fmt_ident(p) for p in e.right_asset.split("."))
                 lines.append(
-                    f"- {e.left_asset}.{e.left_col} = {e.right_asset}.{e.right_col} "
+                    f"- {la_fmt}.{self._fmt_ident(e.left_col)} = {ra_fmt}.{self._fmt_ident(e.right_col)} "
                     f"(cardinality={e.cardinality.value}, status={e.cert_status.value}, "
                     f"reliability={e.reliability:.2f}){warn}"
                 )
@@ -138,11 +139,16 @@ class EnterpriseOntologyGraph:
     """
     In-memory multi-provider Semantic Property Graph with:
       - Sub-3ms Hybrid Token + Synonym + Value Sketch seeding
-      - Personalized PageRank (PPR) + Steiner Minimal Connecting Tree join-path pruning
+      - Personalized PageRank (PPR) ranking + join-path pruning (union of cheapest shortest
+        paths from the top anchor to each other anchor; an approximation, not a Steiner tree)
       - Deterministic schema_version_hash for instant drift invalidation
+
+    `value_synonyms` maps a user phrase to stored code values, e.g. {"emea": ["EU_MEA"]}. It is
+    deployment config: no business vocabulary is built into the code. Learned aliases go through
+    `add_value_synonym`.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, value_synonyms: Mapping[str, Sequence[str]] | None = None) -> None:
         self._assets: dict[str, PhysicalAssetNode] = {}
         self._join_edges: dict[tuple[str, str, str, str], JoinEdge] = {}
         self._metrics: dict[str, CanonicalMetric] = {}
@@ -152,6 +158,10 @@ class EnterpriseOntologyGraph:
         self._value_index: dict[str, list[tuple[str, str, str]]] = {}
         self._nx_graph = nx.Graph()
         self._cached_hash: str | None = None
+        self._value_synonyms: dict[str, tuple[str, ...]] = {
+            phrase.strip().lower(): tuple(v.strip().lower() for v in variants)
+            for phrase, variants in (value_synonyms or {}).items()
+        }
 
     # --- Mutation API ---
 
@@ -289,21 +299,32 @@ class EnterpriseOntologyGraph:
             self._cached_hash = hashlib.sha256(raw).hexdigest()[:16]
         return self._cached_hash
 
-    def find_edges_between(self, asset_a: str, asset_b: str) -> list[JoinEdge]:
+    def find_edges_between(
+        self,
+        asset_a: str,
+        asset_b: str,
+        on_columns: Iterable[tuple[str, str]] | None = None,
+    ) -> list[JoinEdge]:
+        """
+        Edges between two assets matched by fully-qualified name (same-named tables in different
+        schemas never collide). With `on_columns` = [(col_of_a, col_of_b), ...], only edges whose
+        key columns match one of those pairs are returned, e.g. the columns of a JOIN ... ON.
+        """
         la, lb = asset_a.lower(), asset_b.lower()
+        pairs = {(a.lower(), b.lower()) for a, b in on_columns} if on_columns is not None else None
         matched: list[JoinEdge] = []
-        for (k_la, _, k_ra, _), edge in self._join_edges.items():
-            if (k_la == la and k_ra == lb) or (k_la == lb and k_ra == la) or (
-                k_la.split(".")[-1] == la.split(".")[-1]
-                and k_ra.split(".")[-1] == lb.split(".")[-1]
-            ) or (
-                k_la.split(".")[-1] == lb.split(".")[-1]
-                and k_ra.split(".")[-1] == la.split(".")[-1]
-            ):
+        for (k_la, k_lc, k_ra, k_rc), edge in self._join_edges.items():
+            if k_la == la and k_ra == lb:
+                cols = (k_lc, k_rc)
+            elif k_la == lb and k_ra == la:
+                cols = (k_rc, k_lc)
+            else:
+                continue
+            if pairs is None or cols in pairs:
                 matched.append(edge)
         return matched
 
-    # --- Sub-3ms Hybrid + Personalized PageRank + Steiner Join Subgraph Retrieval ---
+    # --- Hybrid seeding + Personalized PageRank + shortest-path join subgraph retrieval ---
 
     def retrieve_subgraph(
         self,
@@ -346,8 +367,11 @@ class EnterpriseOntologyGraph:
             if any(p in q_lower for p in phrases if p) or (q_tokens & c_tokens):
                 matched_concepts.append(c)
 
-        # 3. Value Alias / Sketch Linker (maps e.g. "EMEA" -> dim_customers.region_code = 'EU_MEA')
-        value_matches = self._match_values(q_lower, q_tokens, principal)
+        # 3. Value alias / sketch linker: question terms -> indexed column values, learned aliases
+        #    and configured `value_synonyms`. Sketches are profiled without row filters, so a
+        #    row-filtered principal gets no value echo (it could reveal rows it cannot read).
+        row_filtered = bool(principal.row_filter_attributes)
+        value_matches = [] if row_filtered else self._match_values(q_lower, q_tokens, principal)
 
         # 4. Compute Seed Personalization Scores across accessible PhysicalAssets
         seed_scores: dict[str, float] = {}
@@ -384,10 +408,10 @@ class EnterpriseOntologyGraph:
         total_seed = sum(seed_scores.values())
         if total_seed > 0 and sub_nx.number_of_nodes() > 1 and sub_nx.number_of_edges() > 0:
             personalization = {k: v / total_seed for k, v in seed_scores.items()}
-            try:
-                ppr = nx.pagerank(sub_nx, alpha=0.80, personalization=personalization, weight="weight", max_iter=80)
-            except Exception:
-                ppr = personalization
+            # No fallback: a missing scipy or non-convergence must surface, not silently skip PPR.
+            ppr = nx.pagerank(
+                sub_nx, alpha=0.80, personalization=personalization, weight="weight", max_iter=80
+            )
         else:
             ppr = seed_scores
 
@@ -403,7 +427,8 @@ class EnterpriseOntologyGraph:
         if not anchors:
             anchors = ranked_keys[: min(3, max_tables)]
 
-        # 6. Steiner Connecting Paths: ensure multi-table joins include intermediate bridge tables!
+        # 6. Connecting paths: union of cheapest root->anchor shortest paths, so bridge tables are
+        #    included. Not a minimum Steiner tree (paths are not jointly optimised).
         selected_set: set[str] = set(anchors)
         if len(anchors) >= 2 and sub_nx.number_of_edges() > 0:
             root = anchors[0]
@@ -449,7 +474,11 @@ class EnterpriseOntologyGraph:
         )
 
         sub_sketches = {
-            (ak, ck): sk
+            (ak, ck): (
+                sk.model_copy(update={"top_values": [], "min_value": None, "max_value": None})
+                if row_filtered
+                else sk
+            )
             for (ak, ck), sk in self._sketches.items()
             if ak in selected_fqn_lower
         }
@@ -479,8 +508,8 @@ class EnterpriseOntologyGraph:
             if len(norm_val) >= 2 and re.search(rf"\b{re.escape(norm_val)}\b", q_lower):
                 candidates_to_probe.append((norm_val, norm_val, 1.0))
 
-        # Built-in domain code synonym expansion (e.g., "emea" -> "eu_mea")
-        for human_phrase, code_variants in _BUILTIN_VALUE_SYNONYMS.items():
+        # Configured phrase -> stored-code synonyms (deployment config, not built in)
+        for human_phrase, code_variants in self._value_synonyms.items():
             if re.search(rf"\b{re.escape(human_phrase)}\b", q_lower):
                 for variant in code_variants:
                     if variant in self._value_index:

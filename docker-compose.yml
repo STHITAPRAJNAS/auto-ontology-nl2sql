@@ -1,0 +1,26 @@
+# Local test stack: Postgres 16 + pgvector.
+#   - database `nl2sql_memory`: adk-memory-platform schema (learned SQL, episodes, playbooks)
+#   - database `warehouse`: a real SQL target for the Postgres adapter / RLS tests
+# Port 5435 so it does not collide with other local pgvector stacks (5433/5434).
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: nl2sql-postgres
+    environment:
+      POSTGRES_USER: nl2sql
+      POSTGRES_PASSWORD: nl2sql_local
+      POSTGRES_DB: nl2sql_memory
+    ports:
+      - "5435:5432"
+    volumes:
+      - ../adk-memory-platform/docs/sql/001_postgres_rls_and_partitions.sql:/docker-entrypoint-initdb.d/001_memory_platform.sql:ro
+      - ./docker/002_warehouse.sql:/docker-entrypoint-initdb.d/002_warehouse.sql:ro
+      - nl2sql_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U nl2sql -d nl2sql_memory"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  nl2sql_pgdata:

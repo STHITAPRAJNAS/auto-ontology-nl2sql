@@ -22,6 +22,20 @@ from ..security import contains_personal_or_pii_literal
 _ISO_DATE_RE = re.compile(r"\b(20\d{2}-\d{2}-\d{2})\b")
 _QUARTER_RE = re.compile(r"\b(20\d{2}[-\s]?Q[1-4]|Q[1-4][-\s]?20\d{2})\b", re.IGNORECASE)
 _YEAR_RE = re.compile(r"\b(20[1-3]\d)\b")
+# Structured failure codes: linter emits `[CODE] msg; [CODE] msg`, critic emits `CODE: msg`.
+_BRACKET_CODE_RE = re.compile(r"(?:^|;\s*)\[([A-Z][A-Z0-9_]+)\]")
+_LEADING_CODE_RE = re.compile(r"^\s*([A-Z][A-Z0-9_]+)(?::|\s*$)")
+FANOUT_FAILURE_CODES = frozenset({"JOIN_FANOUT_TRAP"})
+ZERO_ROW_FAILURE_CODES = frozenset({"ZERO_ROWS"})
+
+
+def failure_codes(reason: str) -> set[str]:
+    """Structured codes in a failure reason; free-text message bodies are never interpreted."""
+    codes = set(_BRACKET_CODE_RE.findall(reason))
+    lead = _LEADING_CODE_RE.match(reason)
+    if lead:
+        codes.add(lead.group(1))
+    return codes
 
 
 @dataclass(frozen=True)
@@ -112,6 +126,10 @@ class GeneralizabilityEngine:
                 quoted = f"'{concrete_val}'"
                 if quoted in out_sql:
                     out_sql = out_sql.replace(quoted, f"'{slot_token}'")
+        # Every masked slot must map to a substituted literal; otherwise the template would
+        # replay the original values for a different question (e.g. Q1's SQL for "Q2").
+        if any(slot_token not in out_sql for slot_token in skeleton.slot_values):
+            return None
         return out_sql
 
     def bind_template_slots(
@@ -120,6 +138,8 @@ class GeneralizabilityEngine:
         skeleton: QuestionSkeleton,
     ) -> str | None:
         """Safely binds new user turn slot values into a verified SQL template."""
+        if any(slot_token not in template_sql for slot_token in skeleton.slot_values):
+            return None  # template ignores a slot the question sets -> would answer the wrong question
         bound = template_sql
         for slot_token, concrete_val in skeleton.slot_values.items():
             # Sanitize concrete_val against SQL injection quotes
@@ -162,30 +182,48 @@ class GeneralizabilityEngine:
             pattern_tags.append("safe_ratio_division")
         pattern_name = "+".join(pattern_tags)
 
-        cte_names = {
-            (cte.alias_or_name or "").lower() for cte in ast.find_all(exp.CTE) if cte.alias_or_name
-        }
+        cte_map: dict[str, str] = {}
+        alias_map: dict[str, str] = {}
         table_map: dict[str, str] = {}
         col_map: dict[str, str] = {}
 
+        def _ph(mapping: dict[str, str], name: str, prefix: str) -> exp.Identifier:
+            placeholder = mapping.setdefault(name.lower(), f"__{prefix}_{len(mapping) + 1}__")
+            return exp.Identifier(this=placeholder, quoted=False)
+
         anon_ast = ast.copy()
-        for tbl in anon_ast.find_all(exp.Table):
+        # CTE names and table/subquery aliases are tenant vocabulary too.
+        for ta in list(anon_ast.find_all(exp.TableAlias)):
+            if ta.name:
+                is_cte = isinstance(ta.parent, exp.CTE)
+                ta.set("this", _ph(cte_map if is_cte else alias_map, ta.name, "CTE" if is_cte else "ALIAS"))
+            for c in ta.args.get("columns") or []:
+                c.replace(_ph(col_map, c.name, "COL"))
+
+        for tbl in list(anon_ast.find_all(exp.Table)):
             tname = tbl.name.lower()
-            if tname in cte_names:
-                continue
-            placeholder = table_map.setdefault(tname, f"__TBL_{len(table_map) + 1}__")
+            ident = _ph(cte_map, tname, "CTE") if tname in cte_map else _ph(table_map, tname, "TBL")
             tbl.set("catalog", None)
             tbl.set("db", None)
-            tbl.set("this", exp.Identifier(this=placeholder, quoted=False))
+            tbl.set("this", ident)
 
-        for col in anon_ast.find_all(exp.Column):
-            cname = col.name.lower()
-            placeholder = col_map.setdefault(cname, f"__COL_{len(col_map) + 1}__")
-            col.set("this", exp.Identifier(this=placeholder, quoted=False))
+        for al in list(anon_ast.find_all(exp.Alias)):
+            if al.alias:
+                al.set("alias", _ph(col_map, al.alias, "COL"))
 
-        for lit in anon_ast.find_all(exp.Literal):
-            if lit.is_string:
-                lit.set("this", "__STR_LIT__")
+        for col in list(anon_ast.find_all(exp.Column)):
+            col.set("this", _ph(col_map, col.name, "COL"))
+            qual = (col.table or "").lower()
+            if qual:
+                mapping = next(
+                    (m for m in (alias_map, cte_map, table_map) if qual in m), alias_map
+                )
+                col.set("table", _ph(mapping, qual, "ALIAS"))
+            col.set("db", None)
+            col.set("catalog", None)
+
+        for lit in list(anon_ast.find_all(exp.Literal)):
+            lit.set("this", "__STR_LIT__" if lit.is_string else "__NUM_LIT__")
 
         return pattern_name, anon_ast.sql()
 
@@ -199,11 +237,21 @@ class GeneralizabilityEngine:
         failed_attempts: list[tuple[str, str]] | None = None,
         user_correction_note: str | None = None,
         value_matches: list[ValueAliasMatch] | None = None,
+        verified_by_execution: bool | None = None,
     ) -> list[LearnedArtifact]:
         """
         Extracts learnings from verified executions, self-repair traces (`failed_attempts`), and
         explicit user corrections, assigning each artifact its exact safe `ShareScope`.
+
+        `verified_by_execution`: whether `verified_sql` actually executed successfully. Defaults
+        to `True` only when no `user_correction_note` is given: taught (human-supplied) SQL is
+        recorded as unverified until a later successful execution re-ingests it.
         """
+        executed = (
+            verified_by_execution
+            if verified_by_execution is not None
+            else user_correction_note is None
+        )
         artifacts: list[LearnedArtifact] = []
         schema_hash = self._ontology.schema_version_hash()
         effective_val_matches = list(value_matches or [])
@@ -237,7 +285,7 @@ class GeneralizabilityEngine:
                         canonical_sql_ast=canonical_verified,
                         referenced_columns=ref_cols,
                         corroborating_users=[principal.user_id],
-                        verified_by_execution=True,
+                        verified_by_execution=executed,
                         schema_version_hash=schema_hash,
                     )
                 )
@@ -245,10 +293,10 @@ class GeneralizabilityEngine:
 
         # 2. Analyze Self-Repair Traces (Iteration 1 failed -> Iteration k verified!)
         for failed_sql, failure_reason in failed_attempts or []:
-            reason_upper = failure_reason.upper()
+            codes = failure_codes(failure_reason)
 
             # 2a. Join Fan-Out / Grain Trap Repair -> Pure Relational Truth -> TENANT_SHARED + PORTABLE_PLAYBOOK!
-            if "FANOUT" in reason_upper or "DUPLICATE" in reason_upper or "GRAIN" in reason_upper:
+            if codes & FANOUT_FAILURE_CODES:
                 diff_summary = self._summarize_ast_diff(failed_sql, verified_sql, dialect)
                 aid = self._make_id("grain", principal.tenant_id, "shared", diff_summary)
                 artifacts.append(
@@ -267,14 +315,14 @@ class GeneralizabilityEngine:
                         canonical_sql_ast=canonical_verified,
                         referenced_columns=ref_cols,
                         corroborating_users=[principal.user_id],
-                        verified_by_execution=True,
+                        verified_by_execution=executed,
                         passed_regression_gate=True,
                         schema_version_hash=schema_hash,
                     )
                 )
 
             # 2b. Zero-Row Literal Value Mismatch Repair -> Factual Catalog Value -> TENANT_SHARED!
-            elif "0 ROWS" in reason_upper or "ZERO_ROWS" in reason_upper or "EMPTY" in reason_upper:
+            elif codes & ZERO_ROW_FAILURE_CODES:
                 val_delta = self._extract_literal_replacement(failed_sql, verified_sql, dialect)
                 if val_delta:
                     col_name, bad_lit, good_lit, owner_asset = val_delta
@@ -308,7 +356,7 @@ class GeneralizabilityEngine:
                             ),
                             referenced_columns=ref_cols,
                             corroborating_users=[principal.user_id],
-                            verified_by_execution=True,
+                            verified_by_execution=executed,
                             passed_regression_gate=True,
                             schema_version_hash=schema_hash,
                         )
@@ -330,13 +378,13 @@ class GeneralizabilityEngine:
                     canonical_sql_ast=canonical_verified,
                     referenced_columns=ref_cols,
                     corroborating_users=[principal.user_id],
-                    verified_by_execution=True,
+                    verified_by_execution=executed,
                     schema_version_hash=schema_hash,
                 )
             )
 
         # 4. Verified Parameterized Skeleton Template -> TENANT_SHARED for <10ms Tier-0 Fast-Path!
-        if not user_correction_note:
+        if not user_correction_note and executed:
             param_sql = self.parameterize_sql_with_slots(canonical_verified, q_skel, dialect="databricks")
             if param_sql:
                 tid = self._make_id("tmpl", principal.tenant_id, "shared", q_skel.skeleton)
@@ -354,14 +402,16 @@ class GeneralizabilityEngine:
                         slot_bindings=q_skel.slot_values,
                         referenced_columns=ref_cols,
                         corroborating_users=[principal.user_id],
-                        verified_by_execution=True,
+                        verified_by_execution=executed,
                         passed_regression_gate=True,
                         schema_version_hash=schema_hash,
                     )
                 )
 
         # 5. De-Identified Portable Analytical Playbook -> PORTABLE_PLAYBOOK (cross-tenant & cross-DB!)
-        portable = self.deidentify_to_portable_playbook(verified_sql, dialect=dialect)
+        portable = (
+            self.deidentify_to_portable_playbook(verified_sql, dialect=dialect) if executed else None
+        )
         if portable is not None:
             pattern_name, anon_sql = portable
             pid = self._make_id("play", "global", pattern_name, anon_sql)
@@ -379,7 +429,7 @@ class GeneralizabilityEngine:
                         f"`{anon_sql}`"
                     ),
                     canonical_sql_ast=anon_sql,
-                    verified_by_execution=True,
+                    verified_by_execution=executed,
                     passed_regression_gate=True,
                     schema_version_hash="*",
                 )

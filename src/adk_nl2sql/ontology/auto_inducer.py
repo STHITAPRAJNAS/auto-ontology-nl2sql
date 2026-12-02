@@ -25,19 +25,10 @@ from ..models import (
 )
 from .graph import EnterpriseOntologyGraph
 
-_ABBREV_EXPANSIONS: dict[str, list[str]] = {
-    "cust": ["customer", "client", "account"],
-    "acct": ["account", "enterprise", "customer"],
-    "rev": ["revenue", "sales", "turnover"],
-    "arr": ["annual recurring revenue", "recurring revenue"],
-    "mrr": ["monthly recurring revenue"],
-    "amt": ["amount", "value", "total"],
-    "qty": ["quantity", "units", "volume"],
-    "promo": ["promotion", "discount", "campaign"],
-    "inv": ["invoice", "billing"],
-    "sub": ["subscription", "contract"],
-    "org": ["organization", "workspace", "enterprise"],
-}
+
+def _quote_ident(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
 
 _TIER_AUTHORITY: dict[AssetTier, float] = {
     AssetTier.METRIC_VIEW: 1.0,
@@ -59,9 +50,18 @@ class AutoOntologyInducer:
       4. Links shared enterprise keys across providers (e.g. Snowflake <-> Databricks).
     """
 
-    def __init__(self, registry: ProviderRegistry, *, validate_joins_via_sql: bool = True) -> None:
+    def __init__(
+        self,
+        registry: ProviderRegistry,
+        *,
+        validate_joins_via_sql: bool = True,
+        abbreviation_expansions: dict[str, list[str]] | None = None,
+    ) -> None:
+        """`abbreviation_expansions` (e.g. {"cust": ["customer", "client"]}) is deployment config;
+        the first expansion names the concept. No business vocabulary is built in."""
         self._registry = registry
         self._validate_joins_via_sql = validate_joins_via_sql
+        self._abbrev = {k.lower(): v for k, v in (abbreviation_expansions or {}).items() if v}
 
     async def induce(self, graph: EnterpriseOntologyGraph | None = None) -> EnterpriseOntologyGraph:
         onto = graph or EnterpriseOntologyGraph()
@@ -120,23 +120,35 @@ class AutoOntologyInducer:
             for sk in batch:
                 sketch_map[(sk.asset_fqn.lower(), sk.column_name.lower())] = sk
                 onto.index_column_sketch(sk)
-                # Auto-promote unique key candidates if PK wasn't declared in DDL!
+                # Promote a data-unique `*_id` column to PK only when no PK was declared, so a
+                # declared PK is never widened into a fake composite key.
                 if sk.is_unique_key_candidate and sk.column_name.lower().endswith("_id"):
                     asset = onto.assets.get(sk.asset_fqn.lower())
-                    if asset and sk.column_name not in asset.primary_keys:
+                    if asset and not asset.primary_keys:
                         asset.primary_keys.append(sk.column_name)
                         if sk.column_name in asset.columns:
                             asset.columns[sk.column_name].is_primary_key = True
 
         # 3. Induce Declared FK Joins
-        short_to_fqn = {a.asset_fqn.split(".")[-1].lower(): a.asset_fqn for a in onto.assets.values()}
+        # Short-name fallback only for unambiguous names (same table name in 2 schemas -> no entry)
+        short_counts = Counter(a.asset_fqn.split(".")[-1].lower() for a in onto.assets.values())
+        short_to_fqn = {
+            a.asset_fqn.split(".")[-1].lower(): a.asset_fqn
+            for a in onto.assets.values()
+            if short_counts[a.asset_fqn.split(".")[-1].lower()] == 1
+        }
         for asset in onto.assets.values():
             for col in asset.columns.values():
                 if col.foreign_key_target:
                     t_parts = col.foreign_key_target.split(".")
-                    target_tbl_short = t_parts[-2].lower() if len(t_parts) >= 2 else ""
+                    target_tbl = ".".join(t_parts[:-1]).lower()
                     target_col = t_parts[-1]
-                    target_fqn = short_to_fqn.get(target_tbl_short)
+                    # Exact FQN first; short-name fallback only when the target isn't an asset key.
+                    target_fqn = (
+                        onto.assets[target_tbl].asset_fqn
+                        if target_tbl in onto.assets
+                        else short_to_fqn.get(target_tbl.split(".")[-1])
+                    )
                     if target_fqn:
                         card = self._infer_cardinality(
                             onto, sketch_map, asset.asset_fqn, col.name, target_fqn, target_col
@@ -188,6 +200,17 @@ class AutoOntologyInducer:
         except Exception:
             return []
 
+    @staticmethod
+    def _is_unique(
+        asset: PhysicalAssetNode | None, col: str, sketch: ColumnValueSketch | None
+    ) -> bool:
+        """Only a single-column PK (or a data-unique column) implies uniqueness.
+        A member of a composite PK, e.g. order_items(order_id, product_id), is not unique."""
+        single_pk = bool(
+            asset and len(asset.primary_keys) == 1 and asset.primary_keys[0].lower() == col.lower()
+        )
+        return single_pk or bool(sketch and sketch.is_unique_key_candidate)
+
     def _infer_cardinality(
         self,
         onto: EnterpriseOntologyGraph,
@@ -202,14 +225,8 @@ class AutoOntologyInducer:
         l_sk = sketch_map.get((left_fqn.lower(), left_col.lower()))
         r_sk = sketch_map.get((right_fqn.lower(), right_col.lower()))
 
-        l_unique = bool(
-            (l_asset and left_col in l_asset.primary_keys)
-            or (l_sk and l_sk.is_unique_key_candidate)
-        )
-        r_unique = bool(
-            (r_asset and right_col in r_asset.primary_keys)
-            or (r_sk and r_sk.is_unique_key_candidate)
-        )
+        l_unique = self._is_unique(l_asset, left_col, l_sk)
+        r_unique = self._is_unique(r_asset, right_col, r_sk)
 
         if l_unique and r_unique:
             return JoinCardinality.ONE_TO_ONE
@@ -355,11 +372,26 @@ class AutoOntologyInducer:
         Discovers undeclared FKs and cross-provider entity links, then runs NVIDIA Auto-Ontology
         style empirical SQL join probes to prune false-positive homonym keys (`0` matched rows)!
         """
+        non_key_id_words = {
+            "paid", "void", "valid", "solid", "fluid", "grid", "guid", "uuid",
+            "hybrid", "rapid", "vivid", "acid", "arid", "candid", "humid", "liquid",
+            "lucid", "rigid", "stupid", "timid", "bid", "lid", "kid", "mid", "rid",
+        }
         key_columns: dict[str, list[tuple[PhysicalAssetNode, str]]] = defaultdict(list)
         for asset in onto.assets.values():
             for col_name in asset.columns:
                 cl = col_name.lower()
-                if cl.endswith(("_id", "_key")):
+                is_key_like = (
+                    cl.endswith(("_id", "_key", "_code"))
+                    or (
+                        len(col_name) >= 4
+                        and (
+                            col_name.endswith(("ID", "Id", "Key", "Code"))
+                            or (cl.endswith("id") and cl not in non_key_id_words)
+                        )
+                    )
+                )
+                if is_key_like:
                     key_columns[cl].append((asset, col_name))
 
         existing_pairs = {
@@ -373,11 +405,7 @@ class AutoOntologyInducer:
             pk_holders = [
                 (a, c)
                 for a, c in occurrences
-                if c in a.primary_keys
-                or (
-                    sketch_map.get((a.asset_fqn.lower(), key_name)) is not None
-                    and sketch_map[(a.asset_fqn.lower(), key_name)].is_unique_key_candidate
-                )
+                if self._is_unique(a, c, sketch_map.get((a.asset_fqn.lower(), key_name)))
             ]
             anchors = pk_holders or occurrences[:1]
             for anchor_asset, anchor_col in anchors:
@@ -391,6 +419,7 @@ class AutoOntologyInducer:
                         continue
 
                     same_provider = anchor_asset.provider_id == other_asset.provider_id
+                    has_overlap: bool | None = None
                     if (
                         same_provider
                         and self._validate_joins_via_sql
@@ -405,9 +434,10 @@ class AutoOntologyInducer:
                             anchor_col,
                             sys_principal,
                         )
-                        if not has_overlap:
+                        if has_overlap is False:
                             # False-positive key homonym (0 matching keys in data) -> prune!
                             continue
+                    if same_provider and has_overlap:
                         prov = "sql_join_probed"
                         cert = OntologyCertStatus.VERIFIED
                         conf = 0.92
@@ -450,25 +480,34 @@ class AutoOntologyInducer:
         right_fqn: str,
         right_col: str,
         principal: AuthPrincipal,
-    ) -> bool:
-        """Executes a bounded SQL join test; returns False ONLY if query runs cleanly with 0 matches."""
+    ) -> bool | None:
+        """
+        Probes whether sampled child (`left`) key values exist in the FULL parent (`right`) key set.
+        Returns False only if the probe ran cleanly with 0 matches; None if it could not run.
+        """
         adapter = self._registry.get(provider_id)
+        q_left = ".".join(_quote_ident(p) for p in left_fqn.split("."))
+        q_right = ".".join(_quote_ident(p) for p in right_fqn.split("."))
+        lc, rc = _quote_ident(left_col), _quote_ident(right_col)
+        # Sampling only the child side is safe: every sampled value is checked against all parents.
         probe_sql = (
-            f'SELECT COUNT(*) AS matched_cnt FROM '
-            f'(SELECT "{left_col}" AS jk FROM {left_fqn} WHERE "{left_col}" IS NOT NULL LIMIT 500) l '
-            f'JOIN (SELECT "{right_col}" AS jk FROM {right_fqn} WHERE "{right_col}" IS NOT NULL LIMIT 500) r '
-            f'ON l.jk = r.jk'
+            f"SELECT COUNT(*) AS matched_cnt FROM "
+            f"(SELECT DISTINCT {lc} AS jk FROM {q_left} WHERE {lc} IS NOT NULL LIMIT 500) c "
+            f"WHERE EXISTS (SELECT 1 FROM {q_right} p WHERE p.{rc} = c.jk)"
         )
         try:
-            tbl = await adapter.execute_arrow(probe_sql, principal=principal, row_limit=1)
+            native = sqlglot.transpile(
+                probe_sql, read="postgres", write=adapter.capabilities.sqlglot_dialect
+            )[0]
+            tbl = await adapter.execute_arrow(native, principal=principal, row_limit=1)
             rows = tbl.to_pylist()
             if rows:
                 cnt = int(next(iter(rows[0].values())) or 0)
                 return cnt > 0
             return False
         except Exception:
-            # If remote adapter has no live connection during offline metadata load, keep as draft
-            return True
+            # No live connection / type mismatch: unknown, so the caller keeps the edge as DRAFT.
+            return None
 
     def _induce_business_concepts(self, onto: EnterpriseOntologyGraph) -> None:
         concept_assets: dict[str, set[str]] = defaultdict(set)
@@ -484,17 +523,17 @@ class AutoOntologyInducer:
                 concept_assets[stem].add(asset.asset_fqn)
                 concept_syns[stem].update({stem, f"{stem}s", short_tbl})
             for p in parts:
-                if p in _ABBREV_EXPANSIONS:
-                    canonical = _ABBREV_EXPANSIONS[p][0]
+                if p in self._abbrev:
+                    canonical = self._abbrev[p][0]
                     concept_assets[canonical].add(asset.asset_fqn)
-                    concept_syns[canonical].update([p, *_ABBREV_EXPANSIONS[p]])
+                    concept_syns[canonical].update([p, *self._abbrev[p]])
             for col_name in asset.columns:
                 for token in col_name.lower().split("_"):
-                    if token in _ABBREV_EXPANSIONS:
-                        canonical = _ABBREV_EXPANSIONS[token][0]
+                    if token in self._abbrev:
+                        canonical = self._abbrev[token][0]
                         concept_assets[canonical].add(asset.asset_fqn)
                         concept_cols[canonical].add(f"{asset.asset_fqn}.{col_name}")
-                        concept_syns[canonical].update([token, *_ABBREV_EXPANSIONS[token]])
+                        concept_syns[canonical].update([token, *self._abbrev[token]])
 
         for cname, assets_set in concept_assets.items():
             onto.upsert_concept(

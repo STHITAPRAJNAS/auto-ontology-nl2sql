@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pytest
+
 from adk_nl2sql import (
     AuthPrincipal,
     CanonicalMetric,

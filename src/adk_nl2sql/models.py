@@ -264,6 +264,7 @@ class LearnedArtifact(BaseModel):
     schema_version_hash: str = ""
     alpha_hits: int = 2
     beta_misses: int = 0
+    feedback_by: list[str] = Field(default_factory=list)  # "tenant:user" — one vote each
     created_at: str = Field(default_factory=utc_now_iso)
     invalidated_at: str | None = None
 

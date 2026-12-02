@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import httpx
 import pytest
+
 from adk_nl2sql import (
     AuthPrincipal,
     AutoOntologyInducer,
@@ -15,6 +16,7 @@ from adk_nl2sql import (
     SnowflakeCortexAdapter,
     create_app,
 )
+from adk_nl2sql.agents import OntologyAwareDeterministicLlm
 
 
 async def _build_enterprise_multi_cloud_engine() -> EnterpriseNL2SQLAgentEngine:
@@ -23,7 +25,7 @@ async def _build_enterprise_multi_cloud_engine() -> EnterpriseNL2SQLAgentEngine:
     dbx_back.execute_ddl(
         """
         CREATE TABLE dim_customers (
-            customer_id INT,
+            customer_id INT PRIMARY KEY,
             customer_name VARCHAR,
             region_code VARCHAR,
             segment VARCHAR
@@ -34,7 +36,7 @@ async def _build_enterprise_multi_cloud_engine() -> EnterpriseNL2SQLAgentEngine:
             (3, 'Stripe Inc', 'NA', 'ENT');
 
         CREATE TABLE fact_orders (
-            order_id INT,
+            order_id INT PRIMARY KEY,
             customer_id INT,
             enterprise_id VARCHAR,
             order_date DATE,
@@ -96,7 +98,7 @@ async def _build_enterprise_multi_cloud_engine() -> EnterpriseNL2SQLAgentEngine:
     registry.register(sf)
 
     ontology = await AutoOntologyInducer(registry).induce()
-    return EnterpriseNL2SQLAgentEngine(registry=registry, ontology=ontology)
+    return EnterpriseNL2SQLAgentEngine(registry=registry, ontology=ontology, model=OntologyAwareDeterministicLlm())
 
 
 @pytest.mark.asyncio
@@ -153,22 +155,22 @@ async def test_adk_e2e_fanout_self_repair_cross_user_sharing_and_tier0_fast_path
 @pytest.mark.asyncio
 async def test_adk_federated_cross_cloud_and_fastapi_surface() -> None:
     engine = await _build_enterprise_multi_cloud_engine()
-    app = create_app(engine)
+    cfo = AuthPrincipal(user_id="cfo_user", tenant_id="enterprise_alpha")
+    app = create_app(engine, api_keys={"cfo-key": cfo})
 
     transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://testserver",
+        headers={"Authorization": "Bearer cfo-key"},
+    ) as client:
         health = await client.get("/health")
         assert health.status_code == 200
-        assert health.json()["assets_indexed"] == 4
+        assert health.json()["tables"] == 4
 
         # Cross-cloud federated query joining Databricks `fact_orders` + Snowflake `cloud_usage_telemetry`!
         resp = await client.post(
             "/v1/ask",
-            json={
-                "question": "Compare enterprise invoiced net revenue and cloud usage telemetry units",
-                "user_id": "cfo_user",
-                "tenant_id": "enterprise_alpha",
-            },
+            json={"question": "Compare enterprise invoiced net revenue and cloud usage telemetry units"},
         )
         assert resp.status_code == 200
         body = resp.json()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pytest
+
 from adk_nl2sql import (
     AuthPrincipal,
     AutoOntologyInducer,
@@ -15,6 +16,7 @@ from adk_nl2sql import (
     OsiSemanticInterchangeAdapter,
     ProviderRegistry,
 )
+from adk_nl2sql.agents import OntologyAwareDeterministicLlm
 
 
 @pytest.mark.asyncio
@@ -117,7 +119,7 @@ async def test_ppr_certification_weights_osi_yaml_adapter_and_semantic_abstentio
     assert imported_counts["metrics_imported"] == 1
 
     # Zero-overhead LLM `abstain_unanswerable` tool abstains cleanly on out-of-domain queries!
-    engine = EnterpriseNL2SQLAgentEngine(registry=reg, ontology=onto)
+    engine = EnterpriseNL2SQLAgentEngine(registry=reg, ontology=onto, model=OntologyAwareDeterministicLlm())
     abstained = await engine.ask(
         "What were our TikTok influencer ad impressions in Tokyo?",
         principal=AuthPrincipal(user_id="analyst"),

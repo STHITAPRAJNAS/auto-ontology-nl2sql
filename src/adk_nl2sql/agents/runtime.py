@@ -15,13 +15,14 @@ from google.adk.models.base_llm import BaseLlm
 from google.adk.models.llm_request import LlmRequest
 from google.adk.models.llm_response import LlmResponse
 from google.adk.runners import Runner
-from google.adk.sessions import InMemorySessionService
+from google.adk.sessions import BaseSessionService, InMemorySessionService
 from google.adk.tools.base_tool import BaseTool
 from google.adk.tools.tool_context import ToolContext
 from google.adk.workflow import START, Workflow, node
 from google.genai import types
 
 from ..adapters.base import ProviderRegistry
+from ..adapters.duckdb_adapter import is_truncated
 from ..adapters.federated import FederatedQueryExecutor
 from ..learning.flywheel import SleepTimeFlywheel
 from ..learning.generalizability import GeneralizabilityEngine
@@ -36,6 +37,28 @@ from ..ontology.ast_linter import DeterministicSqlAstLinter
 from ..ontology.graph import EnterpriseOntologyGraph
 from ..security import get_current_principal, principal_context
 from .model_router import resolve_adk_model
+
+MAX_EXPLORE_CALLS = 6
+
+
+def json_safe_rows(tbl) -> list[dict[str, Any]]:
+    """Arrow rows as JSON-safe values: tool responses and session state are serialized, and
+    Decimal/date/time values crashed that (scored as errors on ~8% of BIRD questions)."""
+    import datetime
+    import decimal
+
+    def conv(v):
+        if isinstance(v, decimal.Decimal):
+            return float(v)
+        if isinstance(v, (datetime.date, datetime.time, datetime.datetime)):
+            return v.isoformat()
+        if isinstance(v, datetime.timedelta):
+            return str(v)
+        if isinstance(v, (bytes, bytearray)):
+            return v.decode("utf-8", "replace")
+        return v
+
+    return [{k: conv(v) for k, v in row.items()} for row in tbl.to_pylist()]
 
 
 class ContextGroundingAgent(BaseAgent):
@@ -71,6 +94,7 @@ class EnterpriseNL2SQLAgentEngine:
         app_name: str = "adk_enterprise_nl2sql",
         max_loop_iterations: int = 3,
         max_subgraph_tables: int = 6,
+        session_service: BaseSessionService | None = None,
     ) -> None:
         self.registry = registry
         self.ontology = ontology
@@ -84,7 +108,7 @@ class EnterpriseNL2SQLAgentEngine:
         self.max_subgraph_tables = max_subgraph_tables
         self._model = resolve_adk_model(model)
 
-        self._session_service = InMemorySessionService()
+        self._session_service = session_service or build_session_service()
         self._workflow = self._build_adk_workflow()
         self._runner = Runner(
             app_name=self.app_name,
@@ -100,11 +124,13 @@ class EnterpriseNL2SQLAgentEngine:
         @node(name="tier0_and_context_grounder")
         async def tier0_and_context_grounder(ctx: Context):
             question = str(ctx.state.get("current_question") or "")
+            evidence = str(ctx.state.get("external_evidence") or "")
+            retrieval_query = f"{question}\n{evidence}".strip() if evidence else question
             principal = get_current_principal()
 
             # 1. Sub-3ms Personalized PageRank + Steiner Join-Tree Ontology Pruning
             subgraph = engine.ontology.retrieve_subgraph(
-                question, principal=principal, max_tables=engine.max_subgraph_tables
+                retrieval_query, principal=principal, max_tables=engine.max_subgraph_tables
             )
             provider_ids = subgraph.provider_ids or [engine.registry.get(None).provider_id]
             primary_adapter = engine.registry.get(provider_ids[0])
@@ -124,13 +150,17 @@ class EnterpriseNL2SQLAgentEngine:
                     issues = engine.linter.lint(
                         native_sql, principal=principal, dialect=target_dialect
                     )
-                    if not any(i.severity == "error" for i in issues):
+                    if any(i.severity == "error" for i in issues):
+                        await engine.memory.record_feedback(
+                            tmpl_art.artifact_id, principal, correct=False
+                        )
+                    else:
                         arrow_tbl, used_pids = (
                             await engine.federated_executor.execute_federated_sql(
                                 native_sql, principal=principal, source_dialect=target_dialect
                             )
                         )
-                        rows = arrow_tbl.to_pylist()
+                        rows = json_safe_rows(arrow_tbl)
                         tmpl_art.alpha_hits += 1
                         ctx.state["tier0_hit_result"] = {
                             "sql": native_sql,
@@ -181,6 +211,7 @@ class EnterpriseNL2SQLAgentEngine:
             ctx.state["failed_sql_attempts"] = []
             ctx.state["critic_repair_feedback"] = ""
             ctx.state["loop_iterations"] = 0
+            ctx.state["explore_calls"] = 0
             ctx.state["last_tool_execution"] = None
             ctx.state["verified_execution"] = None
 
@@ -225,7 +256,7 @@ class EnterpriseNL2SQLAgentEngine:
                 tool_context.state["last_tool_execution"] = err_payload
                 return err_payload
 
-            rows = arrow_tbl.to_pylist()
+            rows = json_safe_rows(arrow_tbl)
             cols = list(arrow_tbl.column_names)
             payload = {
                 "status": "OK",
@@ -234,12 +265,33 @@ class EnterpriseNL2SQLAgentEngine:
                 "columns": cols,
                 "rows": rows,
                 "row_count": len(rows),
+                "truncated": is_truncated(arrow_tbl),  # tell the model/user the answer is partial
             }
             tool_context.state["last_tool_execution"] = payload
             tool_context.state["critic_repair_feedback"] = ""
             # Skip redundant post-tool LLM chat summarization — cuts live LLM calls & latency by 50%!
             tool_context.actions.skip_summarization = True
             return payload
+
+        async def explore_data(sql: str, tool_context: ToolContext) -> dict[str, Any]:
+            """Run a small read-only lookup (at most 20 rows are returned to you) to check stored
+            values, formats or relationships before writing the answer. This is NOT the answer:
+            the result goes back to you, not to the user."""
+            used = int(tool_context.state.get("explore_calls") or 0) + 1
+            tool_context.state["explore_calls"] = used
+            if used > MAX_EXPLORE_CALLS:
+                return {"status": "BUDGET_EXHAUSTED",
+                        "message": "Exploration budget used. Call execute_verified_sql with your final query now."}
+            principal = get_current_principal()
+            dialect = str(tool_context.state.get("target_dialect") or "databricks")
+            try:
+                tbl, _ = await engine.federated_executor.execute_federated_sql(
+                    sql, principal=principal, source_dialect=dialect, final_row_limit=20
+                )
+            except Exception as exc:
+                return {"status": "EXECUTION_ERROR", "error": str(exc)[:500]}
+            return {"status": "OK", "columns": list(tbl.column_names), "rows": json_safe_rows(tbl),
+                    "truncated": is_truncated(tbl)}
 
         async def abstain_unanswerable(
             missing_concepts: list[str], reason: str, tool_context: ToolContext
@@ -263,9 +315,9 @@ class EnterpriseNL2SQLAgentEngine:
                 "You are an Enterprise Principal NL2SQL Architect.",
                 (
                     "SQL Generation Contract:\n"
-                    "1. Call `execute_verified_sql(sql=...)` with a single read-only SELECT or WITH ... SELECT query.\n"
-                    "2. STRICT PROJECTION RULE: Select ONLY the exact column(s) or scalar value(s) requested by the user question, in the exact order asked. NEVER include extra unrequested label, ID, or count columns (e.g., if asked 'Which artist has the most albums? Return only the Artist Name', project ONLY `ar.Name` and put `COUNT(...)` in `ORDER BY`, NOT in `SELECT`).\n"
-                    "3. DIRTY LITERALS & TYPES: Check `{samples: ...}` on columns for exact string formatting (including leading/trailing whitespace like `' Alameda Science High'` or status codes like `'STATUS_ACTIVE'` / `'EU_DACH'`). Use `CAST(x AS DOUBLE) / NULLIF(y, 0)` for rates, ratios, and percentages.\n"
+                    "1. If you are unsure of stored values, formats or how tables relate, check with `explore_data(sql=...)` first (small read-only lookups; results come back to you). Then call `execute_verified_sql(sql=...)` ONCE with the single read-only SELECT/WITH query that fully answers the question: whatever it returns is the final answer.\n"
+                    "2. PROJECTION: Select only the column(s) or value(s) the question asks for, in the order asked. Do not add unrequested label, ID or count columns; put ranking expressions in ORDER BY rather than SELECT.\n"
+                    "3. LITERALS & TYPES: Copy string literals exactly as they appear in the column `{samples: ...}` (case, spacing, codes). Use `CAST(x AS DOUBLE) / NULLIF(y, 0)` for rates, ratios and percentages.\n"
                     "4. GRAIN SAFETY: When summing or averaging columns on a parent `1` table while joining a `1:N` child table, ALWAYS pre-aggregate the child table by its join key in a `WITH` CTE first.\n"
                     "5. If the question asks for entities or metrics completely absent from the ontology (not even via semantic synonym), call `abstain_unanswerable(missing_concepts=[...], reason=...)` instead of guessing.\n"
                     "6. Once `execute_verified_sql` returns `status: 'OK'` and answers the question, reply with a concise 1-sentence summary."
@@ -293,8 +345,9 @@ class EnterpriseNL2SQLAgentEngine:
         async def ast_grain_and_cost_guardrail(
             tool: BaseTool, args: dict[str, Any], tool_context: Context
         ) -> dict[str, Any] | None:
-            if tool.name != "execute_verified_sql":
+            if tool.name not in ("execute_verified_sql", "explore_data"):
                 return None
+            is_final = tool.name == "execute_verified_sql"
             sql = str(args.get("sql") or "").strip()
             principal = get_current_principal()
             dialect = str(tool_context.state.get("target_dialect") or "databricks")
@@ -306,16 +359,19 @@ class EnterpriseNL2SQLAgentEngine:
                 err_desc = "; ".join(
                     f"[{e.code}] {e.message} Fix: {e.repair_hint}" for e in errors
                 )
-                failed = list(tool_context.state.get("failed_sql_attempts") or [])
-                failed.append((sql, err_desc))
-                tool_context.state["failed_sql_attempts"] = failed
                 blocked_payload = {
                     "status": "BLOCKED_BY_AST_GUARDRAIL",
                     "sql": sql,
                     "errors": [e.model_dump() for e in errors],
                 }
-                tool_context.state["last_tool_execution"] = blocked_payload
+                if is_final:
+                    failed = list(tool_context.state.get("failed_sql_attempts") or [])
+                    failed.append((sql, err_desc))
+                    tool_context.state["failed_sql_attempts"] = failed
+                    tool_context.state["last_tool_execution"] = blocked_payload
                 return blocked_payload
+            if not is_final:
+                return None
 
             # 2. Provider Cost & Partition Pruning Dry-Run Gate
             prov_map = engine.federated_executor.detect_providers_in_sql(sql, read_dialect=dialect)
@@ -342,7 +398,7 @@ class EnterpriseNL2SQLAgentEngine:
             name="sql_generator",
             model=self._model,
             instruction="Synthesize verified enterprise SQL via `execute_verified_sql`, or call `abstain_unanswerable` if out-of-domain.",
-            tools=[execute_verified_sql, abstain_unanswerable],
+            tools=[explore_data, execute_verified_sql, abstain_unanswerable],
             before_model_callback=inject_ontology_dialect_and_memory,
             before_tool_callback=ast_grain_and_cost_guardrail,
             disallow_transfer_to_parent=True,
@@ -619,6 +675,7 @@ class EnterpriseNL2SQLAgentEngine:
         accepted_sql: str,
         correction_note: str,
         dialect: str = "databricks",
+        verified_by_execution: bool = False,
     ) -> list[LearnedArtifact]:
         extracted = self.generalizability.classify_and_extract_learnings(
             question=question,
@@ -626,6 +683,7 @@ class EnterpriseNL2SQLAgentEngine:
             verified_sql=accepted_sql,
             dialect=dialect,
             user_correction_note=correction_note,
+            verified_by_execution=verified_by_execution,
         )
         await self.memory.ingest_artifacts(extracted, app_name=self.app_name)
         return extracted
@@ -636,6 +694,7 @@ class EnterpriseNL2SQLAgentEngine:
         except Exception:
             return None
 
+        sql_tables = {t.name.lower() for t in ast.find_all(exp.Table) if t.name}
         for eq in ast.find_all(exp.EQ):
             if (
                 isinstance(eq.left, exp.Column)
@@ -648,8 +707,12 @@ class EnterpriseNL2SQLAgentEngine:
                 for (_, sk_col_lower), sketch in self.ontology._sketches.items():
                     if sk_col_lower != col_name.lower():
                         continue
+                    if sketch.asset_fqn.split(".")[-1].lower() not in sql_tables:
+                        continue
                     for top_v in sketch.top_values:
                         tv_low = top_v.lower()
+                        if len(tv_low.strip()) < 3:
+                            continue
                         if bad_norm != tv_low and (
                             bad_norm in tv_low
                             or tv_low in bad_norm
@@ -664,7 +727,21 @@ class EnterpriseNL2SQLAgentEngine:
 
     @staticmethod
     def _token_char_overlap(a: str, b: str) -> float:
-        sa, sb = set(re.findall(r"[a-z0-9]", a)), set(re.findall(r"[a-z0-9]", b))
+        # Word-token overlap (character-set overlap matched unrelated values).
+        sa, sb = set(re.findall(r"[a-z0-9]+", a)), set(re.findall(r"[a-z0-9]+", b))
         if not sa or not sb:
             return 0.0
         return len(sa & sb) / max(len(sa), len(sb))
+
+
+def build_session_service() -> BaseSessionService:
+    """ADK sessions in a database when `NL2SQL_SESSION_DB_URL` is set (e.g.
+    `postgresql+asyncpg://nl2sql:nl2sql_local@localhost:5435/nl2sql_memory`), else in-memory."""
+    import os
+
+    url = os.environ.get("NL2SQL_SESSION_DB_URL")
+    if not url:
+        return InMemorySessionService()
+    from google.adk.sessions import DatabaseSessionService
+
+    return DatabaseSessionService(db_url=url)

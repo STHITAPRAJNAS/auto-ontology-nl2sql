@@ -139,6 +139,8 @@ class SleepTimeFlywheel:
         Promotes a candidate to `TENANT_SHARED` ONLY if all golden cases continue to pass!
         """
         report = ConsolidationReport()
+        if not eval_cases:
+            return report  # no eval evidence -> nothing can be shown safe to promote
         candidates = [
             a
             for a in self._memory.all_artifacts()
@@ -176,6 +178,7 @@ class SleepTimeFlywheel:
                 cand.scope = ShareScope.TENANT_CANDIDATE
                 cand.beta_misses += 2
                 report.rejected_ids.append(cand.artifact_id)
+            await self._memory.save_artifact(cand)
 
         return report
 
@@ -219,15 +222,9 @@ class SleepTimeFlywheel:
 
             # AST-level column rename healing!
             try:
-                ast = sqlglot.parse_one(art.canonical_sql_ast)
-
-                def _rename_col(node: exp.Expression) -> exp.Expression:
-                    if isinstance(node, exp.Column) and node.name.lower() == old_column.lower():
-                        node.set("this", exp.Identifier(this=new_column, quoted=False))
-                    return node
-
-                healed_ast = ast.transform(_rename_col)
-                healed_sql = healed_ast.sql()
+                healed_sql = self._rename_column_in_table(
+                    art.canonical_sql_ast, asset_fqn, old_column, new_column
+                )
 
                 # Verify healed SQL compiles (if non-parameterized) or parses cleanly
                 if "__SLOT_" not in healed_sql:
@@ -251,4 +248,43 @@ class SleepTimeFlywheel:
                 art.invalidated_at = utc_now_iso()
                 report.invalidated_ids.append(art.artifact_id)
 
+        for art in self._memory.all_artifacts(include_invalidated=True):
+            await self._memory.save_artifact(art)
         return report
+
+    def _rename_column_in_table(
+        self, sql: str, asset_fqn: str, old_column: str, new_column: str
+    ) -> str:
+        """Renames `old_column` only where it belongs to the drifted table, not every table."""
+        target = asset_fqn.split(".")[-1].lower()
+        old = old_column.lower()
+        short_to_asset = {fqn.split(".")[-1].lower(): a for fqn, a in self._ontology.assets.items()}
+        ast = sqlglot.parse_one(sql)
+        cte_names = {c.alias_or_name.lower() for c in ast.find_all(exp.CTE) if c.alias_or_name}
+
+        def _has_old(table: str) -> bool:
+            asset = short_to_asset.get(table)
+            return asset is not None and old in {c.lower() for c in asset.columns}
+
+        for col in list(ast.find_all(exp.Column)):
+            if col.name.lower() != old:
+                continue
+            scope = col.find_ancestor(exp.Select)
+            tables = [
+                t
+                for t in (scope.find_all(exp.Table) if scope else [])
+                if t.find_ancestor(exp.Select) is scope and t.name.lower() not in cte_names
+            ]
+            if col.table:
+                owner = next(
+                    (t.name.lower() for t in tables if (t.alias_or_name or "").lower() == col.table.lower()),
+                    None,
+                )
+                rename = owner == target
+            else:
+                names = {t.name.lower() for t in tables}
+                # Unqualified: only if the drifted table is in scope and no sibling still has it
+                rename = target in names and not any(_has_old(n) for n in names - {target})
+            if rename:
+                col.set("this", exp.Identifier(this=new_column, quoted=False))
+        return ast.sql()

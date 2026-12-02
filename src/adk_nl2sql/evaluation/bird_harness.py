@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import datetime
 import decimal
 import json
@@ -220,7 +221,11 @@ class BirdBenchmarkHarness:
         model: str | BaseLlm = "auto",
         max_subgraph_tables: int = 8,
         max_loop_iterations: int = 3,
+        item_timeout_s: float = 180.0,
+        progress_jsonl: str | Path | None = None,
     ) -> None:
+        self._item_timeout_s = item_timeout_s
+        self._progress_jsonl = str(progress_jsonl) if progress_jsonl else None
         self._db_paths = {k: str(v) for k, v in db_sqlite_paths.items()}
         self._model = model
         self._max_subgraph_tables = max_subgraph_tables
@@ -280,19 +285,34 @@ class BirdBenchmarkHarness:
                 engine._model if isinstance(engine._model, str) else engine._model.model
             )
 
-            # Execute Gold SQL via DuckDB (transpiled from sqlite dialect) & time median of 3 runs
-            gold_duck_sql = sqlglot.transpile(item.gold_sql, read="sqlite", write="duckdb")[0]
-            gold_rows, gold_median_ms = await self._timed_execute(duck, gold_duck_sql, principal)
+            # Gold runs on the original SQLite file, as in official BIRD/Spider evaluation.py
+            # (transpiling gold to DuckDB changed semantics, e.g. integer division).
+            try:
+                gold_rows, gold_median_ms = self._sqlite_execute(self._db_paths[item.db_id], item.gold_sql)
+            except Exception as exc:
+                results.append(
+                    BirdItemResult(
+                        question_id=item.question_id, db_id=item.db_id, difficulty=item.difficulty,
+                        question=item.question, predicted_sql="", gold_sql=item.gold_sql,
+                        execution_path="gold_failed", exact_ex=0, soft_subset_ex=0, r_ves=0.0,
+                        subgraph_recall=0.0, iterations_used=0, latency_ms=0.0,
+                        newly_shared_count=0, applied_shared_count=0, error=f"Gold SQL failed: {exc}",
+                    )
+                )
+                continue
 
             # Run Agent Turn
             err_str: str | None = None
             try:
-                resp = await engine.ask(
-                    item.question,
-                    principal=principal,
-                    session_id=f"bench_{protocol}_{item.db_id}_{idx}",
-                    evidence=item.evidence or None,
-                    disable_tier0_cache=disable_cache,
+                resp = await asyncio.wait_for(
+                    engine.ask(
+                        item.question,
+                        principal=principal,
+                        session_id=f"bench_{protocol}_{item.db_id}_{idx}",
+                        evidence=item.evidence or None,
+                        disable_tier0_cache=disable_cache,
+                    ),
+                    timeout=self._item_timeout_s,
                 )
                 pred_sql = resp.sql
                 exec_path = resp.execution_path
@@ -313,13 +333,18 @@ class BirdBenchmarkHarness:
 
             pred_rows: list[dict[str, Any]] = []
             pred_median_ms = 9999.0
+            pred_ok = False
             if pred_sql:
                 try:
                     pred_rows, pred_median_ms = await self._timed_execute(duck, pred_sql, principal)
+                    pred_ok = True
                 except Exception as exc:
                     err_str = err_str or f"Predicted SQL execution failed: {exc}"
 
-            exact_ex, soft_ex = compute_bird_ex_and_soft_ex(pred_rows, gold_rows)
+            # No SQL / failed SQL is wrong even when gold returns zero rows (empty == empty).
+            exact_ex, soft_ex = (
+                compute_bird_ex_and_soft_ex(pred_rows, gold_rows) if pred_ok else (0, 0)
+            )
             r_ves = compute_bird_r_ves_reward(exact_ex, gold_median_ms, pred_median_ms)
             recall = compute_subgraph_recall(item.gold_sql, prov_assets)
 
@@ -344,7 +369,28 @@ class BirdBenchmarkHarness:
                 )
             )
 
+            if self._progress_jsonl:
+                with open(self._progress_jsonl, "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"protocol": protocol, **asdict(results[-1])}, default=str) + "\n")
+
         return self._summarize(protocol, resolved_model_label, results)
+
+    @staticmethod
+    def _sqlite_execute(db_path: str, sql: str, repeats: int = 3) -> tuple[list[dict[str, Any]], float]:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        conn.text_factory = lambda b: b.decode("utf-8", "replace")
+        try:
+            cur = conn.execute(sql)
+            cols = [d[0] for d in cur.description or []]
+            rows = [dict(zip(cols, r, strict=False)) for r in cur.fetchall()]
+            timings: list[float] = []
+            for _ in range(repeats):
+                t0 = time.perf_counter()
+                conn.execute(sql).fetchall()
+                timings.append((time.perf_counter() - t0) * 1000.0)
+        finally:
+            conn.close()
+        return rows, statistics.median(timings)
 
     @staticmethod
     async def _timed_execute(
@@ -433,11 +479,22 @@ def load_bird_json_directory(
     limit: int | None = None,
 ) -> tuple[dict[str, str], list[BirdBenchmarkItem]]:
     """Loads official BIRD `mini_dev_sqlite.json` / `dev.json` and maps `.sqlite` files."""
-    raw_items = json.loads(Path(json_path).read_text(encoding="utf-8"))
+    text = Path(json_path).read_text(encoding="utf-8")
+    raw_items = (
+        [json.loads(line) for line in text.splitlines() if line.strip()]
+        if str(json_path).endswith(".jsonl")
+        else json.loads(text)
+    )
+    db_root = Path(databases_root)
+    # Keep only questions whose database is present locally (partial downloads).
+    raw_items = [
+        e for e in raw_items
+        if (db_root / str(e["db_id"]) / f"{e['db_id']}.sqlite").exists()
+        or (db_root / f"{e['db_id']}.sqlite").exists()
+    ]
     if limit is not None:
         raw_items = raw_items[:limit]
 
-    db_root = Path(databases_root)
     db_paths: dict[str, str] = {}
     items: list[BirdBenchmarkItem] = []
 
@@ -829,6 +886,12 @@ def discover_cheapest_gemini_model(preferred: str | None = None) -> str:
     project_root = Path(__file__).resolve().parents[3]
     load_dotenv(project_root / ".env", override=False)
     load_dotenv(override=False)
+
+    # Claude: ANTHROPIC_API_KEY, or ANTHROPIC_KEY_FILE pointing at a file holding the key.
+    if not os.environ.get("ANTHROPIC_API_KEY") and os.environ.get("ANTHROPIC_KEY_FILE"):
+        akey = Path(os.environ["ANTHROPIC_KEY_FILE"]).expanduser()
+        if akey.is_file():
+            os.environ["ANTHROPIC_API_KEY"] = akey.read_text(encoding="utf-8").strip()
 
     if not os.environ.get("GOOGLE_API_KEY") and os.environ.get("GEMINI_API_KEY"):
         os.environ["GOOGLE_API_KEY"] = os.environ["GEMINI_API_KEY"]

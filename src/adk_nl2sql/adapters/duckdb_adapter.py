@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Sequence
 from typing import Any
 
@@ -27,6 +28,38 @@ from ..models import (
 )
 from .base import DataPlatformPort
 
+logger = logging.getLogger(__name__)
+
+# Arrow schema-metadata key flagging that a result was cut at `row_limit` (more rows existed).
+TRUNCATED_METADATA_KEY = b"nl2sql.truncated"
+
+# Below this many rows, "every value is distinct" is not evidence of a key (1-3 row tables
+# make nearly every column look unique). Declared PKs are unaffected.
+MIN_ROWS_FOR_UNIQUE_INFERENCE = 10
+
+
+def mark_truncated(table: pa.Table, truncated: bool) -> pa.Table:
+    meta = dict(table.schema.metadata or {})
+    meta[TRUNCATED_METADATA_KEY] = b"true" if truncated else b"false"
+    return table.replace_schema_metadata(meta)
+
+
+def is_truncated(table: pa.Table) -> bool:
+    """True when an adapter cut this result at its row limit (the answer is incomplete)."""
+    return (table.schema.metadata or {}).get(TRUNCATED_METADATA_KEY) == b"true"
+
+
+def apply_row_limit(table: pa.Table, row_limit: int | None) -> pa.Table:
+    """Slices a result fetched with `row_limit + 1` rows and flags truncation explicitly."""
+    if row_limit is None or table.num_rows <= row_limit:
+        return mark_truncated(table, False)
+    logger.warning("Query result truncated to row_limit=%d rows", row_limit)
+    return mark_truncated(table.slice(0, row_limit), True)
+
+
+def quote_ident(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
 
 class DuckDBAdapter(DataPlatformPort):
     """High-speed DuckDB OLAP adapter with Arrow zero-copy output, RLS filtering, and profiling."""
@@ -39,10 +72,17 @@ class DuckDBAdapter(DataPlatformPort):
         seed_query_history: Sequence[HistoricalQueryEvent] | None = None,
         seed_lineage: Sequence[LineageEdge] | None = None,
         table_metadata_overrides: dict[str, dict[str, Any]] | None = None,
+        allow_external_access: bool = False,
+        min_rows_for_unique_inference: int = MIN_ROWS_FOR_UNIQUE_INFERENCE,
     ) -> None:
         import asyncio
 
         self._conn = duckdb.connect(database)
+        if not allow_external_access:
+            # Blocks read_csv/read_text/glob/ATTACH/COPY/httpfs from generated SQL. Data is still
+            # loadable: DDL, Arrow registration and `load_sqlite_database` (Python sqlite3) work.
+            self._conn.execute("SET enable_external_access = false")
+        self._min_rows_for_unique = min_rows_for_unique_inference
         self._lock = asyncio.Lock()
         self._capabilities = ProviderCapabilities(
             provider_id=provider_id,
@@ -84,6 +124,7 @@ class DuckDBAdapter(DataPlatformPort):
         import sqlite3
 
         sconn = sqlite3.connect(sqlite_path)
+        sconn.text_factory = lambda b: b.decode("utf-8", "replace")
         loaded_tables: list[str] = []
         try:
             scur = sconn.cursor()
@@ -94,22 +135,24 @@ class DuckDBAdapter(DataPlatformPort):
                 ).fetchall()
             ]
             for tbl in tables:
-                pragma_cols = scur.execute(f'PRAGMA table_info("{tbl}")').fetchall()
-                pragma_fks = scur.execute(f'PRAGMA foreign_key_list("{tbl}")').fetchall()
+                pragma_cols = scur.execute(f"PRAGMA table_info({quote_ident(tbl)})").fetchall()
                 col_names = [c[1] for c in pragma_cols]
-                pk_cols = [c[1] for c in pragma_cols if int(c[5] or 0) > 0]
-                fk_map = {str(fk[3]): f"{fk[2]}.{fk[4]}" for fk in pragma_fks}
+                # Composite PKs list every member; consumers must treat only 1-column PKs as unique.
+                pk_cols = [
+                    c[1] for c in sorted(pragma_cols, key=lambda c: c[5]) if int(c[5] or 0) > 0
+                ]
+                fk_map = self._sqlite_single_column_fks(scur, tbl)
 
-                rows = scur.execute(f'SELECT * FROM "{tbl}"').fetchall()
+                rows = scur.execute(f"SELECT * FROM {quote_ident(tbl)}").fetchall()
                 if rows:
-                    pylist = [dict(zip(col_names, r, strict=False)) for r in rows]
-                    arrow_tbl = pa.Table.from_pylist(pylist)
+                    arrow_tbl = self._rows_to_arrow_safe(col_names, rows)
                     self.register_arrow_table(tbl, arrow_tbl)
                 else:
                     col_defs = ", ".join(
-                        f'"{c[1]}" {self._map_sqlite_type(str(c[2]))}' for c in pragma_cols
+                        f"{quote_ident(c[1])} {self._map_sqlite_type(str(c[2]))}"
+                        for c in pragma_cols
                     )
-                    self.execute_ddl(f'CREATE TABLE "{tbl}" ({col_defs})')
+                    self.execute_ddl(f"CREATE TABLE {quote_ident(tbl)} ({col_defs})")
 
                 self._overrides[tbl.lower()] = {
                     "primary_keys": pk_cols,
@@ -119,6 +162,69 @@ class DuckDBAdapter(DataPlatformPort):
         finally:
             sconn.close()
         return loaded_tables
+
+    @staticmethod
+    def _sqlite_single_column_fks(scur: Any, tbl: str) -> dict[str, str]:
+        """
+        Maps child column -> "parent.parent_col" for single-column FKs only. A NULL `to` means the
+        FK references the parent's PK, which is resolved here. Composite FKs are skipped: splitting
+        them into independent single-column edges would create join paths that are not keys.
+        """
+        groups: dict[int, list[tuple[Any, ...]]] = {}
+        for fk in scur.execute(f"PRAGMA foreign_key_list({quote_ident(tbl)})").fetchall():
+            groups.setdefault(int(fk[0]), []).append(fk)
+        fk_map: dict[str, str] = {}
+        for members in groups.values():
+            if len(members) != 1:
+                continue  # composite FK -> no single-column edge
+            _, _, parent, child_col, parent_col = members[0][:5]
+            if parent_col is None:
+                parent_pk = [
+                    c[1]
+                    for c in scur.execute(f"PRAGMA table_info({quote_ident(parent)})").fetchall()
+                    if int(c[5] or 0) > 0
+                ]
+                if len(parent_pk) != 1:
+                    continue  # parent missing or has a composite PK
+                parent_col = parent_pk[0]
+            fk_map[str(child_col)] = f"{parent}.{parent_col}"
+        return fk_map
+
+    @staticmethod
+    def _rows_to_arrow_safe(col_names: Sequence[str], rows: Sequence[tuple[Any, ...]]) -> pa.Table:
+        """Converts SQLite row tuples into a PyArrow Table even when SQLite columns mix affinity types."""
+        arrays: list[pa.Array] = []
+        for col_idx in range(len(col_names)):
+            col_vals = [
+                r[col_idx].decode("utf-8", "replace")
+                if isinstance(r[col_idx], (bytes, bytearray))
+                else r[col_idx]
+                for r in rows
+            ]
+            try:
+                arrays.append(pa.array(col_vals))
+            except (pa.ArrowInvalid, pa.ArrowTypeError):
+                non_null = [v for v in col_vals if v is not None]
+                if non_null and all(
+                    isinstance(v, (int, float)) and not isinstance(v, bool) for v in non_null
+                ):
+                    arrays.append(pa.array([float(v) if v is not None else None for v in col_vals]))
+                else:
+                    arrays.append(pa.array([str(v) if v is not None else None for v in col_vals]))
+        return pa.Table.from_arrays(arrays, names=list(col_names))
+
+    def transpile_sql(self, sql: str, source_dialect: str | None = None) -> str:
+        """Transpiles canonical/SQLite/backtick SQL cleanly into DuckDB dialect."""
+        target = self.capabilities.sqlglot_dialect
+        if "`" in sql and source_dialect in (None, "duckdb"):
+            try:
+                return sqlglot.parse_one(sql, read="sqlite").sql(dialect=target)
+            except Exception:
+                pass
+        try:
+            return sqlglot.parse_one(sql, read=source_dialect).sql(dialect=target)
+        except Exception:
+            return sqlglot.parse_one(sql, read="sqlite").sql(dialect=target)
 
     @staticmethod
     def _map_sqlite_type(raw_type: str) -> str:
@@ -135,7 +241,7 @@ class DuckDBAdapter(DataPlatformPort):
         tmp_name = f"__arrow_src_{view_name}"
         self._conn.register(tmp_name, table)
         self._conn.execute(
-            f'CREATE OR REPLACE TABLE "{view_name}" AS SELECT * FROM "{tmp_name}"'
+            f"CREATE OR REPLACE TABLE {quote_ident(view_name)} AS SELECT * FROM {quote_ident(tmp_name)}"
         ).fetchall()
         self._conn.unregister(tmp_name)
 
@@ -144,6 +250,30 @@ class DuckDBAdapter(DataPlatformPort):
 
     def add_lineage(self, edges: Sequence[LineageEdge]) -> None:
         self._lineage.extend(edges)
+
+    def _declared_constraints(
+        self, schema_name: str, table_name: str
+    ) -> tuple[list[str], dict[str, str]]:
+        """PK columns and single-column FKs declared in DuckDB DDL (composite FKs skipped)."""
+        rows = self._conn.execute(
+            """
+            SELECT constraint_type, constraint_column_names, referenced_table,
+                   referenced_column_names
+            FROM duckdb_constraints()
+            WHERE schema_name = ? AND table_name = ?
+              AND constraint_type IN ('PRIMARY KEY', 'FOREIGN KEY')
+            """,
+            [schema_name, table_name],
+        ).fetchall()
+        pk: list[str] = []
+        fks: dict[str, str] = {}
+        for ctype, cols, ref_table, ref_cols in rows:
+            if ctype == "PRIMARY KEY":
+                pk = list(cols)
+            elif len(cols) == 1 and ref_table and len(ref_cols or []) == 1:
+                ref = ref_table if schema_name == "main" else f"{schema_name}.{ref_table}"
+                fks[cols[0]] = f"{ref}.{ref_cols[0]}"
+        return pk, fks
 
     async def harvest_catalog_metadata(
         self, schemas: Sequence[str] | None = None
@@ -174,9 +304,12 @@ class DuckDBAdapter(DataPlatformPort):
             ).fetchall()
 
             override = self._overrides.get(fqn.lower(), {})
-            pk_cols = {c.lower() for c in override.get("primary_keys", [])}
+            declared_pk, declared_fks = self._declared_constraints(schema_name, table_name)
+            pk_cols = {c.lower() for c in override.get("primary_keys", declared_pk)}
             part_cols = {c.lower() for c in override.get("partition_columns", [])}
-            fk_map = {k.lower(): v for k, v in override.get("foreign_keys", {}).items()}
+            fk_map = {
+                k.lower(): v for k, v in override.get("foreign_keys", declared_fks).items()
+            }
             col_comments = {k.lower(): v for k, v in override.get("column_comments", {}).items()}
 
             cols = [
@@ -251,7 +384,7 @@ class DuckDBAdapter(DataPlatformPort):
         for col_name, dtype in col_rows:
             if target_set and col_name.lower() not in target_set:
                 continue
-            qcol = f'"{col_name}"'
+            qcol = quote_ident(col_name)
             stat_rows = self._conn.execute(
                 f"""
                 SELECT
@@ -293,7 +426,9 @@ class DuckDBAdapter(DataPlatformPort):
                     top_values=top_vals,
                     min_value=min_v,
                     max_value=max_v,
-                    is_unique_key_candidate=(total > 0 and ndv == total and nulls == 0),
+                    is_unique_key_candidate=(
+                        total >= self._min_rows_for_unique and ndv == total and nulls == 0
+                    ),
                 )
             )
         return sketches
@@ -370,21 +505,30 @@ class DuckDBAdapter(DataPlatformPort):
             )
 
     async def execute_arrow(
-        self, sql: str, principal: AuthPrincipal, row_limit: int = 500
+        self, sql: str, principal: AuthPrincipal, row_limit: int | None = 500
     ) -> pa.Table:
+        """
+        Returns at most `row_limit` rows (None = unbounded). If more rows existed the result is
+        flagged (`is_truncated(table)` is True) and a warning is logged, never cut silently.
+        """
         native_sql = self._apply_rls_filters(
             self.transpile_sql(sql, source_dialect=self.capabilities.sqlglot_dialect),
             principal,
         )
-        bounded_sql = f"SELECT * FROM ({native_sql.rstrip().rstrip(';')}) AS _q LIMIT {int(row_limit)}"
+        bounded_sql = native_sql.rstrip().rstrip(";")
+        if row_limit is not None:
+            # One extra row so truncation is detected.
+            bounded_sql = f"SELECT * FROM ({bounded_sql}) AS _q LIMIT {int(row_limit) + 1}"
         async with self._lock:
             with self._conn.cursor() as cur:
                 rel = cur.sql(bounded_sql)
                 if hasattr(rel, "to_arrow_table"):
-                    return rel.to_arrow_table()
-                if hasattr(rel, "fetch_arrow_table"):
-                    return rel.fetch_arrow_table()
-                return rel.arrow().read_all()
+                    tbl = rel.to_arrow_table()
+                elif hasattr(rel, "fetch_arrow_table"):
+                    tbl = rel.fetch_arrow_table()
+                else:
+                    tbl = rel.arrow().read_all()
+        return apply_row_limit(tbl, row_limit)
 
     def _apply_rls_filters(self, sql: str, principal: AuthPrincipal) -> str:
         """Enforces OBO row-level security attributes if configured on the caller's AuthPrincipal."""
@@ -416,8 +560,8 @@ class DuckDBAdapter(DataPlatformPort):
     @staticmethod
     def _quote_fqn(schema_name: str, table_name: str) -> str:
         if schema_name == "main":
-            return f'"{table_name}"'
-        return f'"{schema_name}"."{table_name}"'
+            return quote_ident(table_name)
+        return f"{quote_ident(schema_name)}.{quote_ident(table_name)}"
 
     def _extract_est_cardinality(self, node: Any) -> int:
         if isinstance(node, list):

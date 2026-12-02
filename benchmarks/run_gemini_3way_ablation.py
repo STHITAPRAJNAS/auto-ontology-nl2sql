@@ -21,6 +21,11 @@ from pathlib import Path
 from typing import Any
 
 import sqlglot
+from google.adk.agents import LlmAgent
+from google.adk.runners import Runner
+from google.adk.sessions import InMemorySessionService
+from google.genai import types
+
 from adk_nl2sql import (
     AuthPrincipal,
     AutoOntologyInducer,
@@ -39,10 +44,6 @@ from adk_nl2sql.evaluation import (
     discover_cheapest_gemini_model,
     fetch_public_chinook_bird_suite,
 )
-from google.adk.agents import LlmAgent
-from google.adk.runners import Runner
-from google.adk.sessions import InMemorySessionService
-from google.genai import types
 
 
 async def _run_with_429_backoff(coro_fn: Callable[[], Awaitable[tuple[Any, float]]]) -> tuple[Any, float]:
