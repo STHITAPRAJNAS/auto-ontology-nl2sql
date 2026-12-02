@@ -1,0 +1,412 @@
+{
+  "selected_model": "gemini-flash-lite-latest",
+  "suite": "10_item_unhinted_bird_dirty_plus_11table_chinook",
+  "summary_comparison": {
+    "arm1_raw_ddl_baseline": {
+      "arm": "arm1_raw_ddl_baseline",
+      "model": "gemini-flash-lite-latest",
+      "total_questions": 10,
+      "exact_ex_pct": 20.0,
+      "soft_subset_ex_pct": 20.0,
+      "r_ves_score": 20.0,
+      "mean_latency_ms": 1179.37,
+      "p50_latency_ms": 1173.8,
+      "wave1_ex_pct": 33.33,
+      "wave2_ex_pct": 0.0,
+      "wave1_p50_latency_ms": 1193.18,
+      "wave2_p50_latency_ms": 1147.66
+    },
+    "arm2_static_ontology_nvidia_equiv": {
+      "arm": "arm2_static_ontology_nvidia_equiv",
+      "model": "gemini-flash-lite-latest",
+      "total_questions": 10,
+      "exact_ex_pct": 10.0,
+      "soft_subset_ex_pct": 10.0,
+      "r_ves_score": 10.0,
+      "mean_latency_ms": 1250.36,
+      "p50_latency_ms": 1241.83,
+      "wave1_ex_pct": 16.67,
+      "wave2_ex_pct": 0.0,
+      "wave1_p50_latency_ms": 1257.26,
+      "wave2_p50_latency_ms": 1200.57
+    },
+    "arm3_full_adk_ontology_plus_composite_memory": {
+      "arm": "arm3_full_adk_ontology_plus_composite_memory",
+      "model": "gemini-flash-lite-latest",
+      "total_questions": 10,
+      "exact_ex_pct": 90.0,
+      "soft_subset_ex_pct": 90.0,
+      "r_ves_score": 90.0,
+      "mean_latency_ms": 753.92,
+      "p50_latency_ms": 704.21,
+      "wave1_ex_pct": 83.33,
+      "wave2_ex_pct": 100.0,
+      "wave1_p50_latency_ms": 1004.89,
+      "wave2_p50_latency_ms": 26.8,
+      "tier0_template_cache_hits": 3,
+      "total_composite_memory_entries": 12
+    }
+  },
+  "detailed_arms": [
+    {
+      "arm": "arm1_raw_ddl_baseline",
+      "model": "gemini-flash-lite-latest",
+      "total_questions": 10,
+      "exact_ex_pct": 20.0,
+      "soft_subset_ex_pct": 20.0,
+      "r_ves_score": 20.0,
+      "mean_latency_ms": 1179.37,
+      "p50_latency_ms": 1173.8,
+      "wave1_ex_pct": 33.33,
+      "wave2_ex_pct": 0.0,
+      "wave1_p50_latency_ms": 1193.18,
+      "wave2_p50_latency_ms": 1147.66,
+      "items": [
+        {
+          "question_id": "q01_dirty_whitespace",
+          "difficulty": "moderate",
+          "exact_ex": 0,
+          "soft_subset_ex": 0,
+          "r_ves": 0.0,
+          "latency_ms": 1072.26,
+          "predicted_sql": "SELECT CAST(f.FreeMealCount AS DOUBLE) / f.Enrollment AS free_meal_rate\nFROM schools s\nJOIN frpm f ON s.CDSCode = f.CDSCode\nWHERE s.SchoolName = 'Alameda Science High'\n  AND f.AcademicYear = 2025;\n"
+        },
+        {
+          "question_id": "q02_dirty_status_enum",
+          "difficulty": "moderate",
+          "exact_ex": 0,
+          "soft_subset_ex": 0,
+          "r_ves": 0.0,
+          "latency_ms": 1088.18,
+          "predicted_sql": "SELECT MAX(CAST(f.FreeMealCount AS DOUBLE) / f.Enrollment) AS max_free_meal_rate\nFROM frpm f\nJOIN schools s ON f.CDSCode = s.CDSCode\nWHERE f.AcademicYear = 2025\n  AND s.CharterFlag = 1\n  AND s.StatusType = 'Active'\n  AND f.Enrollment > 0;\n"
+        },
+        {
+          "question_id": "q03_undocumented_region_code",
+          "difficulty": "moderate",
+          "exact_ex": 0,
+          "soft_subset_ex": 0,
+          "r_ves": 0.0,
+          "latency_ms": 1178.5,
+          "predicted_sql": "\nSELECT \n    SUM(l.principal_usd) AS total_active_principal_usd\nFROM loans l\nJOIN accounts a ON l.account_id = a.account_id\nWHERE a.region_code = 'DACH'\n  AND l.loan_status = 'active'\n  AND l.issue_year = 2026;\n"
+        },
+        {
+          "question_id": "q04_finance_1toN_chasm_trap",
+          "difficulty": "challenging",
+          "exact_ex": 0,
+          "soft_subset_ex": 0,
+          "r_ves": 0.0,
+          "latency_ms": 1207.87,
+          "predicted_sql": "\nSELECT \n    a.region_code,\n    SUM(l.principal_usd) AS total_active_loan_principal,\n    SUM(li.paid_usd) AS total_installment_amount_paid\nFROM accounts a\nJOIN loans l ON a.account_id = l.account_id\nLEFT JOIN loan_installments li ON l.loan_id = li.loan_id\nWHERE l.issue_year = 2026 AND l.loan_status = 'active'\nGROUP BY a.region_code\nORDER BY total_active_loan_principal DESC;\n"
+        },
+        {
+          "question_id": "q05_chinook_1toN_chasm_trap",
+          "difficulty": "challenging",
+          "exact_ex": 1,
+          "soft_subset_ex": 1,
+          "r_ves": 1.0,
+          "latency_ms": 1377.94,
+          "predicted_sql": "SELECT \n  (SELECT SUM(Total) FROM Invoice WHERE BillingCountry = 'Germany') AS total_billing_amount,\n  (SELECT SUM(il.Quantity) FROM InvoiceLine il JOIN Invoice i ON il.InvoiceId = i.InvoiceId WHERE i.BillingCountry = 'Germany') AS total_quantity_sold\n"
+        },
+        {
+          "question_id": "q06_chinook_strict_single_col",
+          "difficulty": "moderate",
+          "exact_ex": 1,
+          "soft_subset_ex": 1,
+          "r_ves": 1.0,
+          "latency_ms": 1228.05,
+          "predicted_sql": "SELECT Artist.Name\nFROM Artist\nJOIN Album ON Artist.ArtistId = Album.ArtistId\nGROUP BY Artist.ArtistId, Artist.Name\nORDER BY COUNT(Album.AlbumId) DESC\nLIMIT 1"
+        },
+        {
+          "question_id": "q07_schools_2026_stream",
+          "difficulty": "moderate",
+          "exact_ex": 0,
+          "soft_subset_ex": 0,
+          "r_ves": 0.0,
+          "latency_ms": 1169.09,
+          "predicted_sql": "\nSELECT MAX(CAST(f.FreeMealCount AS DOUBLE) / f.Enrollment) AS highest_rate\nFROM frpm f\nJOIN schools s ON f.CDSCode = s.CDSCode\nWHERE f.AcademicYear = 2026\n  AND s.CharterFlag = 1\n  AND s.StatusType = 'Active'\n  AND f.Enrollment > 0\n"
+        },
+        {
+          "question_id": "q08_finance_dach_2025_stream",
+          "difficulty": "moderate",
+          "exact_ex": 0,
+          "soft_subset_ex": 0,
+          "r_ves": 0.0,
+          "latency_ms": 1126.23,
+          "predicted_sql": "\nSELECT sum(l.principal_usd) AS total_active_loan_principal\nFROM loans l\nJOIN accounts a ON l.account_id = a.account_id\nWHERE a.region_code = 'DACH'\n  AND l.issue_year = 2025\n  AND l.loan_status = 'Active'\n"
+        },
+        {
+          "question_id": "q09_finance_tier_1toN_stream",
+          "difficulty": "challenging",
+          "exact_ex": 0,
+          "soft_subset_ex": 0,
+          "r_ves": 0.0,
+          "latency_ms": 1230.38,
+          "predicted_sql": "SELECT \n    a.account_tier,\n    SUM(l.principal_usd) AS total_active_loan_principal,\n    COALESCE(SUM(i.paid_usd), 0.0) AS total_installment_amount_paid\nFROM accounts a\nJOIN loans l ON a.account_id = l.account_id\nLEFT JOIN loan_installments i ON l.loan_id = i.loan_id\nWHERE l.issue_year = 2026 AND l.loan_status = 'active'\nGROUP BY a.account_tier\nORDER BY total_active_loan_principal DESC;"
+        },
+        {
+          "question_id": "q10_chinook_france_1toN_stream",
+          "difficulty": "challenging",
+          "exact_ex": 0,
+          "soft_subset_ex": 0,
+          "r_ves": 0.0,
+          "latency_ms": 1115.18,
+          "predicted_sql": "SELECT SUM(i.Total) AS total_invoice_amount, SUM(il.Quantity) AS total_track_quantity\nFROM Invoice i\nJOIN InvoiceLine il ON i.InvoiceId = il.InvoiceId\nWHERE i.BillingCountry = 'France'"
+        }
+      ]
+    },
+    {
+      "arm": "arm2_static_ontology_nvidia_equiv",
+      "model": "gemini-flash-lite-latest",
+      "total_questions": 10,
+      "exact_ex_pct": 10.0,
+      "soft_subset_ex_pct": 10.0,
+      "r_ves_score": 10.0,
+      "mean_latency_ms": 1250.36,
+      "p50_latency_ms": 1241.83,
+      "wave1_ex_pct": 16.67,
+      "wave2_ex_pct": 0.0,
+      "wave1_p50_latency_ms": 1257.26,
+      "wave2_p50_latency_ms": 1200.57,
+      "items": [
+        {
+          "question_id": "q01_dirty_whitespace",
+          "difficulty": "moderate",
+          "exact_ex": 0,
+          "soft_subset_ex": 0,
+          "r_ves": 0.0,
+          "latency_ms": 1170.46,
+          "predicted_sql": "\nSELECT CAST(f.FreeMealCount AS DOUBLE) / f.Enrollment AS free_meal_rate\nFROM schools s\nJOIN frpm f ON s.CDSCode = f.CDSCode\nWHERE s.SchoolName = 'Alameda Science High'\n  AND f.AcademicYear = 2025;\n"
+        },
+        {
+          "question_id": "q02_dirty_status_enum",
+          "difficulty": "moderate",
+          "exact_ex": 0,
+          "soft_subset_ex": 0,
+          "r_ves": 0.0,
+          "latency_ms": 1258.77,
+          "predicted_sql": "\nSELECT MAX(CAST(f.FreeMealCount AS DOUBLE) / f.Enrollment) AS highest_free_meal_rate\nFROM frpm f\nJOIN schools s ON f.CDSCode = s.CDSCode\nWHERE f.AcademicYear = 2025\n  AND s.CharterFlag = 1\n  AND s.StatusType = 'Active'\n  AND f.Enrollment > 0;\n"
+        },
+        {
+          "question_id": "q03_undocumented_region_code",
+          "difficulty": "moderate",
+          "exact_ex": 0,
+          "soft_subset_ex": 0,
+          "r_ves": 0.0,
+          "latency_ms": 1258.22,
+          "predicted_sql": "SELECT SUM(l.principal_usd) AS total_active_loan_principal_usd\nFROM loans l\nJOIN accounts a ON l.account_id = a.account_id\nWHERE a.region_code = 'DACH'\n  AND l.issue_year = 2026\n  AND l.loan_status = 'active'"
+        },
+        {
+          "question_id": "q04_finance_1toN_chasm_trap",
+          "difficulty": "challenging",
+          "exact_ex": 0,
+          "soft_subset_ex": 0,
+          "r_ves": 0.0,
+          "latency_ms": 1256.31,
+          "predicted_sql": "SELECT \n    a.region_code, \n    SUM(l.principal_usd) AS total_active_loan_principal, \n    SUM(li.paid_usd) AS total_installment_amount_paid \nFROM accounts a \nJOIN loans l ON a.account_id = l.account_id \nLEFT JOIN loan_installments li ON l.loan_id = li.loan_id \nWHERE l.issue_year = 2026 AND l.loan_status = 'Active' \nGROUP BY a.region_code \nORDER BY total_active_loan_principal DESC;"
+        },
+        {
+          "question_id": "q05_chinook_1toN_chasm_trap",
+          "difficulty": "challenging",
+          "exact_ex": 0,
+          "soft_subset_ex": 0,
+          "r_ves": 0.0,
+          "latency_ms": 1184.77,
+          "predicted_sql": "SELECT \n    SUM(DISTINCT i.Total) AS TotalBillingAmount,\n    SUM(il.Quantity) AS TotalTrackQuantity\nFROM Invoice i\nJOIN InvoiceLine il ON i.InvoiceId = il.InvoiceId\nWHERE i.BillingCountry = 'Germany'"
+        },
+        {
+          "question_id": "q06_chinook_strict_single_col",
+          "difficulty": "moderate",
+          "exact_ex": 1,
+          "soft_subset_ex": 1,
+          "r_ves": 1.0,
+          "latency_ms": 1528.75,
+          "predicted_sql": "SELECT Artist.Name\nFROM Artist\nJOIN Album ON Artist.ArtistId = Album.ArtistId\nGROUP BY Artist.ArtistId, Artist.Name\nORDER BY COUNT(Album.AlbumId) DESC\nLIMIT 1;"
+        },
+        {
+          "question_id": "q07_schools_2026_stream",
+          "difficulty": "moderate",
+          "exact_ex": 0,
+          "soft_subset_ex": 0,
+          "r_ves": 0.0,
+          "latency_ms": 1173.78,
+          "predicted_sql": "SELECT MAX(CAST(f.FreeMealCount AS DOUBLE) / f.Enrollment) AS highest_free_meal_rate\nFROM frpm AS f\nJOIN schools AS s ON f.CDSCode = s.CDSCode\nWHERE f.AcademicYear = 2026\n  AND s.CharterFlag = 1\n  AND s.StatusType = 'Active'\n  AND f.Enrollment > 0;"
+        },
+        {
+          "question_id": "q08_finance_dach_2025_stream",
+          "difficulty": "moderate",
+          "exact_ex": 0,
+          "soft_subset_ex": 0,
+          "r_ves": 0.0,
+          "latency_ms": 1155.48,
+          "predicted_sql": "SELECT sum(t1.principal_usd) FROM loans AS t1 INNER JOIN accounts AS t2 ON t1.account_id = t2.account_id WHERE t2.region_code = 'DACH' AND t1.issue_year = 2025 AND t1.loan_status = 'Active'"
+        },
+        {
+          "question_id": "q09_finance_tier_1toN_stream",
+          "difficulty": "challenging",
+          "exact_ex": 0,
+          "soft_subset_ex": 0,
+          "r_ves": 0.0,
+          "latency_ms": 1289.73,
+          "predicted_sql": "SELECT \n    a.account_tier,\n    SUM(l.principal_usd) AS total_active_loan_principal,\n    SUM(li.paid_usd) AS total_installment_amount_paid\nFROM accounts a\nJOIN loans l ON a.account_id = l.account_id\nLEFT JOIN loan_installments li ON l.loan_id = li.loan_id\nWHERE l.issue_year = 2026\nGROUP BY a.account_tier\nORDER BY total_active_loan_principal DESC;"
+        },
+        {
+          "question_id": "q10_chinook_france_1toN_stream",
+          "difficulty": "challenging",
+          "exact_ex": 0,
+          "soft_subset_ex": 0,
+          "r_ves": 0.0,
+          "latency_ms": 1227.35,
+          "predicted_sql": "\nSELECT \n    SUM(DISTINCT i.Total) AS total_billing,\n    SUM(il.Quantity) AS total_quantity\nFROM Invoice i\nJOIN InvoiceLine il ON i.InvoiceId = il.InvoiceId\nWHERE i.BillingCountry = 'France'\n"
+        }
+      ]
+    },
+    {
+      "arm": "arm3_full_adk_ontology_plus_composite_memory",
+      "model": "gemini-flash-lite-latest",
+      "total_questions": 10,
+      "exact_ex_pct": 90.0,
+      "soft_subset_ex_pct": 90.0,
+      "r_ves_score": 90.0,
+      "mean_latency_ms": 753.92,
+      "p50_latency_ms": 704.21,
+      "wave1_ex_pct": 83.33,
+      "wave2_ex_pct": 100.0,
+      "wave1_p50_latency_ms": 1004.89,
+      "wave2_p50_latency_ms": 26.8,
+      "items": [
+        {
+          "question_id": "q01_dirty_whitespace",
+          "difficulty": "moderate",
+          "execution_path": "tier1_single_pass",
+          "iterations_used": 1,
+          "exact_ex": 1,
+          "soft_subset_ex": 1,
+          "r_ves": 1.0,
+          "latency_ms": 1258.12,
+          "applied_shared_count": 0,
+          "newly_shared_count": 2,
+          "predicted_sql": "SELECT CAST(f.FreeMealCount AS DOUBLE) / NULLIF(f.Enrollment, 0) \nFROM frpm f \nJOIN schools s ON f.CDSCode = s.CDSCode \nWHERE s.SchoolName = ' Alameda Science High' AND f.AcademicYear = 2025"
+        },
+        {
+          "question_id": "q02_dirty_status_enum",
+          "difficulty": "moderate",
+          "execution_path": "tier1_single_pass",
+          "iterations_used": 1,
+          "exact_ex": 1,
+          "soft_subset_ex": 1,
+          "r_ves": 1.0,
+          "latency_ms": 621.1,
+          "applied_shared_count": 2,
+          "newly_shared_count": 2,
+          "predicted_sql": "SELECT MAX(CAST(f.FreeMealCount AS DOUBLE) / NULLIF(f.Enrollment, 0)) FROM frpm AS f JOIN schools AS s ON f.CDSCode = s.CDSCode WHERE s.CharterFlag = 1 AND s.StatusType = 'STATUS_ACTIVE' AND f.AcademicYear = 2025"
+        },
+        {
+          "question_id": "q03_undocumented_region_code",
+          "difficulty": "moderate",
+          "execution_path": "tier1_single_pass",
+          "iterations_used": 1,
+          "exact_ex": 1,
+          "soft_subset_ex": 1,
+          "r_ves": 1.0,
+          "latency_ms": 1253.0,
+          "applied_shared_count": 0,
+          "newly_shared_count": 1,
+          "predicted_sql": "SELECT SUM(l.principal_usd) FROM loans l JOIN accounts a ON l.account_id = a.account_id WHERE l.loan_status = 'ACTIVE' AND l.issue_year = 2026 AND a.region_code = 'EU_DACH'"
+        },
+        {
+          "question_id": "q04_finance_1toN_chasm_trap",
+          "difficulty": "challenging",
+          "execution_path": "tier1_single_pass",
+          "iterations_used": 1,
+          "exact_ex": 0,
+          "soft_subset_ex": 0,
+          "r_ves": 0.0,
+          "latency_ms": 756.78,
+          "applied_shared_count": 1,
+          "newly_shared_count": 2,
+          "predicted_sql": "WITH pre_installments AS (\n    SELECT loan_id, SUM(paid_usd) AS total_paid\n    FROM loan_installments\n    GROUP BY loan_id\n)\nSELECT \n    a.region_code,\n    SUM(l.principal_usd) AS total_active_principal,\n    SUM(pi.total_paid) AS total_installment_paid\nFROM accounts AS a\nJOIN loans AS l ON a.account_id = l.account_id\nLEFT JOIN pre_installments AS pi ON l.loan_id = pi.loan_id\nWHERE l.loan_status = 'ACTIVE' \n  AND l.issue_year = 2026\nGROUP BY a.region_code\nORDER BY total_active_principal DESC"
+        },
+        {
+          "question_id": "q05_chinook_1toN_chasm_trap",
+          "difficulty": "challenging",
+          "execution_path": "tier2_self_repaired",
+          "iterations_used": 2,
+          "exact_ex": 1,
+          "soft_subset_ex": 1,
+          "r_ves": 1.0,
+          "latency_ms": 2069.12,
+          "applied_shared_count": 0,
+          "newly_shared_count": 3,
+          "predicted_sql": "WITH InvoiceLineSummary AS (\n    SELECT InvoiceId, SUM(Quantity) AS TotalQuantity\n    FROM InvoiceLine\n    GROUP BY InvoiceId\n)\nSELECT \n    SUM(i.Total) AS TotalBillingAmount,\n    SUM(ils.TotalQuantity) AS TotalTrackQuantity\nFROM Invoice i\nJOIN InvoiceLineSummary ils ON i.InvoiceId = ils.InvoiceId\nWHERE i.BillingCountry = 'Germany'"
+        },
+        {
+          "question_id": "q06_chinook_strict_single_col",
+          "difficulty": "moderate",
+          "execution_path": "tier1_single_pass",
+          "iterations_used": 1,
+          "exact_ex": 1,
+          "soft_subset_ex": 1,
+          "r_ves": 1.0,
+          "latency_ms": 651.65,
+          "applied_shared_count": 2,
+          "newly_shared_count": 1,
+          "predicted_sql": "SELECT\n  t1.Name\nFROM Artist AS t1\nJOIN Album AS t2\n  ON t1.ArtistId = t2.ArtistId\nGROUP BY\n  t1.ArtistId,\n  t1.Name\nORDER BY\n  COUNT(t2.AlbumId) DESC\nLIMIT 1"
+        },
+        {
+          "question_id": "q07_schools_2026_stream",
+          "difficulty": "moderate",
+          "execution_path": "tier0_template_cache",
+          "iterations_used": 0,
+          "exact_ex": 1,
+          "soft_subset_ex": 1,
+          "r_ves": 1.0,
+          "latency_ms": 20.62,
+          "applied_shared_count": 1,
+          "newly_shared_count": 0,
+          "predicted_sql": "SELECT MAX(CAST(f.FreeMealCount AS DOUBLE) / NULLIF(f.Enrollment, 0)) FROM frpm AS f JOIN schools AS s ON f.CDSCode = s.CDSCode WHERE s.CharterFlag = 1 AND s.StatusType = 'STATUS_ACTIVE' AND f.AcademicYear = 2026"
+        },
+        {
+          "question_id": "q08_finance_dach_2025_stream",
+          "difficulty": "moderate",
+          "execution_path": "tier0_template_cache",
+          "iterations_used": 0,
+          "exact_ex": 1,
+          "soft_subset_ex": 1,
+          "r_ves": 1.0,
+          "latency_ms": 14.34,
+          "applied_shared_count": 1,
+          "newly_shared_count": 0,
+          "predicted_sql": "SELECT SUM(l.principal_usd) FROM loans AS l JOIN accounts AS a ON l.account_id = a.account_id WHERE l.loan_status = 'ACTIVE' AND l.issue_year = 2025 AND a.region_code = 'EU_DACH'"
+        },
+        {
+          "question_id": "q09_finance_tier_1toN_stream",
+          "difficulty": "challenging",
+          "execution_path": "tier1_single_pass",
+          "iterations_used": 1,
+          "exact_ex": 1,
+          "soft_subset_ex": 1,
+          "r_ves": 1.0,
+          "latency_ms": 861.5,
+          "applied_shared_count": 3,
+          "newly_shared_count": 1,
+          "predicted_sql": "WITH pre_installments AS (\n    SELECT loan_id, SUM(paid_usd) AS total_paid\n    FROM loan_installments\n    GROUP BY loan_id\n)\nSELECT \n    a.account_tier,\n    SUM(l.principal_usd) AS total_active_principal,\n    SUM(pi.total_paid) AS total_installment_paid\nFROM accounts AS a\nJOIN loans AS l ON a.account_id = l.account_id\nLEFT JOIN pre_installments AS pi ON l.loan_id = pi.loan_id\nWHERE l.loan_status = 'ACTIVE' AND l.issue_year = 2026\nGROUP BY a.account_tier\nORDER BY total_active_principal DESC"
+        },
+        {
+          "question_id": "q10_chinook_france_1toN_stream",
+          "difficulty": "challenging",
+          "execution_path": "tier0_template_cache",
+          "iterations_used": 0,
+          "exact_ex": 1,
+          "soft_subset_ex": 1,
+          "r_ves": 1.0,
+          "latency_ms": 32.99,
+          "applied_shared_count": 1,
+          "newly_shared_count": 0,
+          "predicted_sql": "WITH InvoiceLineSummary AS (SELECT InvoiceId, SUM(Quantity) AS TotalQuantity FROM InvoiceLine GROUP BY InvoiceId) SELECT SUM(i.Total) AS TotalBillingAmount, SUM(ils.TotalQuantity) AS TotalTrackQuantity FROM Invoice AS i JOIN InvoiceLineSummary AS ils ON i.InvoiceId = ils.InvoiceId WHERE i.BillingCountry = 'France'"
+        }
+      ],
+      "tier0_template_cache_hits": 3,
+      "total_composite_memory_entries": 12
+    }
+  ]
+}

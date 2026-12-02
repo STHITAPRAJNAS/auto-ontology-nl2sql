@@ -1,0 +1,254 @@
+"""Sleep-Time Consolidation, Shadow Eval Gate, Schema-Drift Auto-Healer & DPO/Retriever Flywheel."""
+
+from __future__ import annotations
+
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass, field
+
+import sqlglot
+import sqlglot.expressions as exp
+
+from ..adapters.base import ProviderRegistry
+from ..models import (
+    ArtifactKind,
+    AuthPrincipal,
+    OntologyCertStatus,
+    ShareScope,
+    utc_now_iso,
+)
+from ..ontology.graph import EnterpriseOntologyGraph
+from .memory_service import SharedLearningMemoryService
+
+
+@dataclass(frozen=True)
+class GoldenEvalCase:
+    case_id: str
+    question: str
+    principal: AuthPrincipal
+    validator: Callable[[list[dict]], bool]
+
+
+@dataclass
+class DpoPreferenceSample:
+    question: str
+    subgraph_prompt: str
+    rejected_sql: str
+    rejection_reason: str
+    chosen_sql: str
+    provider_id: str
+
+
+@dataclass
+class RetrieverContrastiveSample:
+    question: str
+    positive_assets: list[str]
+    hard_negative_assets: list[str]
+
+
+@dataclass
+class ConsolidationReport:
+    promoted_ids: list[str] = field(default_factory=list)
+    rejected_ids: list[str] = field(default_factory=list)
+    healed_ids: list[str] = field(default_factory=list)
+    invalidated_ids: list[str] = field(default_factory=list)
+
+
+class SleepTimeFlywheel:
+    """
+    Asynchronous self-improvement loop modeled on NVIDIA NeMo Data Flywheel + Sleep-Time Consolidation:
+      1. Counterfactual Shadow Regression Gate: replays `GoldenEvalCase` suite before promoting
+         quarantined `TENANT_CANDIDATE` rules to `TENANT_SHARED`.
+      2. Lineage-Guided Schema Drift Self-Healer: rewrites `LearnedArtifact` SQL ASTs when upstream
+         tables rename columns (or invalidates stale templates cleanly if dropped).
+      3. Zero-Label Parametric Flywheel: harvests DPO SQL preference pairs and Contrastive
+         Retriever hard-negative pairs from production `LoopAgent` traces.
+    """
+
+    def __init__(
+        self,
+        ontology: EnterpriseOntologyGraph,
+        memory: SharedLearningMemoryService,
+        registry: ProviderRegistry,
+    ) -> None:
+        self._ontology = ontology
+        self._memory = memory
+        self._registry = registry
+        self._dpo_samples: list[DpoPreferenceSample] = []
+        self._retriever_samples: list[RetrieverContrastiveSample] = []
+
+    def record_self_repair_trace(
+        self,
+        *,
+        question: str,
+        subgraph_prompt: str,
+        rejected_sql: str,
+        rejection_reason: str,
+        chosen_sql: str,
+        provider_id: str,
+    ) -> None:
+        self._dpo_samples.append(
+            DpoPreferenceSample(
+                question=question,
+                subgraph_prompt=subgraph_prompt,
+                rejected_sql=rejected_sql,
+                rejection_reason=rejection_reason,
+                chosen_sql=chosen_sql,
+                provider_id=provider_id,
+            )
+        )
+
+    def record_retriever_trace(
+        self,
+        *,
+        question: str,
+        retrieved_assets: Sequence[str],
+        verified_sql: str,
+        dialect: str,
+    ) -> None:
+        try:
+            ast = sqlglot.parse_one(verified_sql, read=dialect)
+            used_short = {t.name.lower() for t in ast.find_all(exp.Table)}
+        except Exception:
+            return
+        positives = [a for a in retrieved_assets if a.split(".")[-1].lower() in used_short]
+        hard_negatives = [a for a in retrieved_assets if a.split(".")[-1].lower() not in used_short]
+        if positives and hard_negatives:
+            self._retriever_samples.append(
+                RetrieverContrastiveSample(
+                    question=question,
+                    positive_assets=positives,
+                    hard_negative_assets=hard_negatives,
+                )
+            )
+
+    @property
+    def dpo_dataset(self) -> list[DpoPreferenceSample]:
+        return list(self._dpo_samples)
+
+    @property
+    def retriever_dataset(self) -> list[RetrieverContrastiveSample]:
+        return list(self._retriever_samples)
+
+    async def run_shadow_gated_consolidation(
+        self,
+        eval_cases: Sequence[GoldenEvalCase],
+        query_runner: Callable[[str, AuthPrincipal], Awaitable[list[dict]]],
+    ) -> ConsolidationReport:
+        """
+        Evaluates quarantined `TENANT_CANDIDATE` rules against `eval_cases`.
+        Promotes a candidate to `TENANT_SHARED` ONLY if all golden cases continue to pass!
+        """
+        report = ConsolidationReport()
+        candidates = [
+            a
+            for a in self._memory.all_artifacts()
+            if a.scope == ShareScope.TENANT_CANDIDATE
+        ]
+
+        for cand in candidates:
+            # Temporarily promote to TENANT_SHARED in shadow test
+            cand.scope = ShareScope.TENANT_SHARED
+            all_passed = True
+            for case in eval_cases:
+                try:
+                    rows = await query_runner(case.question, case.principal)
+                    if not case.validator(rows):
+                        all_passed = False
+                        break
+                except Exception:
+                    all_passed = False
+                    break
+
+            if all_passed:
+                cand.passed_regression_gate = True
+                report.promoted_ids.append(cand.artifact_id)
+                # Upgrade DRAFT concepts mapped to corroborated assets -> VERIFIED!
+                touched_assets = {
+                    ".".join(rc.split(".")[:-1]).lower() for rc in cand.referenced_columns
+                }
+                for concept in self._ontology.concepts:
+                    if concept.cert_status == OntologyCertStatus.DRAFT and any(
+                        ma.lower() in touched_assets for ma in concept.mapped_assets
+                    ):
+                        concept.cert_status = OntologyCertStatus.VERIFIED
+            else:
+                # Roll back promotion on regression!
+                cand.scope = ShareScope.TENANT_CANDIDATE
+                cand.beta_misses += 2
+                report.rejected_ids.append(cand.artifact_id)
+
+        return report
+
+    async def handle_schema_drift(
+        self,
+        *,
+        asset_fqn: str,
+        old_column: str,
+        new_column: str | None = None,
+    ) -> ConsolidationReport:
+        """
+        Lineage-guided schema drift auto-healer:
+          - If `new_column` is provided (column rename / migration), updates the Ontology Graph,
+            rewrites affected `LearnedArtifact` canonical SQL ASTs via `sqlglot`, dry-runs them
+            against the provider adapter, and refreshes `schema_version_hash` with zero downtime!
+          - If `new_column is None` (column dropped with no replacement), marks dependent templates
+            `invalidated_at = utc_now_iso()` so stale SQL is never served.
+        """
+        report = ConsolidationReport()
+        target_ref = f"{asset_fqn}.{old_column}".lower()
+
+        if new_column:
+            self._ontology.rename_column(asset_fqn, old_column, new_column)
+        else:
+            self._ontology.remove_column(asset_fqn, old_column)
+
+        new_hash = self._ontology.schema_version_hash()
+        adapter = self._registry.resolve_for_asset(asset_fqn)
+
+        for art in self._memory.all_artifacts():
+            refs_lower = [r.lower() for r in art.referenced_columns]
+            if target_ref not in refs_lower:
+                if art.kind == ArtifactKind.VERIFIED_TEMPLATE and art.schema_version_hash != "*":
+                    art.schema_version_hash = new_hash
+                continue
+
+            if new_column is None or not art.canonical_sql_ast:
+                art.invalidated_at = utc_now_iso()
+                report.invalidated_ids.append(art.artifact_id)
+                continue
+
+            # AST-level column rename healing!
+            try:
+                ast = sqlglot.parse_one(art.canonical_sql_ast)
+
+                def _rename_col(node: exp.Expression) -> exp.Expression:
+                    if isinstance(node, exp.Column) and node.name.lower() == old_column.lower():
+                        node.set("this", exp.Identifier(this=new_column, quoted=False))
+                    return node
+
+                healed_ast = ast.transform(_rename_col)
+                healed_sql = healed_ast.sql()
+
+                # Verify healed SQL compiles (if non-parameterized) or parses cleanly
+                if "__SLOT_" not in healed_sql:
+                    diag = await adapter.dry_run_and_estimate_cost(
+                        healed_sql, AuthPrincipal(user_id="system")
+                    )
+                    if not diag.valid:
+                        art.invalidated_at = utc_now_iso()
+                        report.invalidated_ids.append(art.artifact_id)
+                        continue
+
+                art.canonical_sql_ast = healed_sql
+                art.rule_instruction = art.rule_instruction.replace(old_column, new_column)
+                art.referenced_columns = [
+                    f"{asset_fqn}.{new_column}" if r.lower() == target_ref else r
+                    for r in art.referenced_columns
+                ]
+                art.schema_version_hash = new_hash
+                report.healed_ids.append(art.artifact_id)
+            except Exception:
+                art.invalidated_at = utc_now_iso()
+                report.invalidated_ids.append(art.artifact_id)
+
+        return report

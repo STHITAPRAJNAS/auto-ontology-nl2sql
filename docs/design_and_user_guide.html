@@ -1,0 +1,1050 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>adk-auto-ontology-nl2sql — Detailed Design &amp; User Guide</title>
+  <style>
+    :root, [data-theme="dark"] {
+      --bg: #0b1120;
+      --bg-elev: #111827;
+      --card: #162033;
+      --card-hover: #1d2a42;
+      --border: #283652;
+      --text: #e5edf8;
+      --muted: #93a4bf;
+      --code-bg: #080d1a;
+      --code-text: #dbeafe;
+      --accent: #38bdf8;
+      --accent-soft: rgba(56, 189, 248, 0.14);
+      --indigo: #818cf8;
+      --emerald: #34d399;
+      --emerald-soft: rgba(52, 211, 153, 0.13);
+      --amber: #fbbf24;
+      --amber-soft: rgba(251, 191, 36, 0.14);
+      --rose: #fb7185;
+      --rose-soft: rgba(251, 113, 133, 0.14);
+      --violet: #c084fc;
+      --violet-soft: rgba(192, 132, 252, 0.14);
+      --shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+    }
+    [data-theme="light"] {
+      --bg: #f8fafc;
+      --bg-elev: #ffffff;
+      --card: #ffffff;
+      --card-hover: #f1f5f9;
+      --border: #cbd5e1;
+      --text: #0f172a;
+      --muted: #475569;
+      --code-bg: #0f172a;
+      --code-text: #e2e8f0;
+      --accent: #0284c7;
+      --accent-soft: rgba(2, 132, 199, 0.10);
+      --indigo: #4f46e5;
+      --emerald: #059669;
+      --emerald-soft: rgba(5, 150, 105, 0.10);
+      --amber: #d97706;
+      --amber-soft: rgba(217, 119, 6, 0.10);
+      --rose: #e11d48;
+      --rose-soft: rgba(225, 29, 72, 0.10);
+      --violet: #7c3aed;
+      --violet-soft: rgba(124, 58, 237, 0.10);
+      --shadow: 0 8px 24px rgba(15, 23, 42, 0.07);
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.58;
+    }
+    .wrap { max-width: 1280px; margin: 0 auto; padding: 28px 24px 72px; }
+    header {
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start;
+      gap: 16px; padding-bottom: 22px; border-bottom: 1px solid var(--border);
+    }
+    .eyebrow {
+      display: inline-flex; align-items: center; gap: 8px;
+      font-size: 12px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase;
+      color: var(--accent); background: var(--accent-soft);
+      padding: 4px 11px; border-radius: 999px; margin-bottom: 8px;
+    }
+    h1 { margin: 0 0 8px; font-size: 28px; letter-spacing: -0.02em; }
+    .subtitle { margin: 0; color: var(--muted); max-width: 860px; font-size: 15px; }
+    .btn {
+      background: var(--card); color: var(--text); border: 1px solid var(--border);
+      padding: 8px 14px; border-radius: 8px; cursor: pointer; font-size: 13px; font-weight: 600;
+      transition: all 0.15s ease;
+    }
+    .btn:hover { border-color: var(--accent); background: var(--card-hover); }
+    .stats-bar {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+      gap: 12px; margin: 22px 0 26px;
+    }
+    .stat {
+      background: var(--card); border: 1px solid var(--border); border-radius: 12px;
+      padding: 14px 16px; box-shadow: var(--shadow);
+    }
+    .stat .k { font-size: 22px; font-weight: 800; color: var(--accent); font-variant-numeric: tabular-nums; }
+    .stat .l { font-size: 12px; color: var(--muted); margin-top: 3px; }
+    .tabs {
+      display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 22px;
+      border-bottom: 1px solid var(--border); padding-bottom: 12px;
+    }
+    .tab-btn {
+      background: transparent; color: var(--muted); border: 1px solid transparent;
+      padding: 9px 15px; border-radius: 8px; cursor: pointer; font-size: 13.5px; font-weight: 600;
+      transition: all 0.15s ease;
+    }
+    .tab-btn:hover { color: var(--text); background: var(--card); }
+    .tab-btn.active {
+      color: var(--accent); background: var(--accent-soft); border-color: var(--accent);
+    }
+    .panel { display: none; }
+    .panel.active { display: block; }
+    .card {
+      background: var(--card); border: 1px solid var(--border); border-radius: 14px;
+      padding: 22px; box-shadow: var(--shadow); margin-bottom: 18px;
+    }
+    .card h2 { margin: 0 0 10px; font-size: 19px; letter-spacing: -0.01em; }
+    .card h3 { margin: 0 0 8px; font-size: 15.5px; color: var(--accent); }
+    .muted { color: var(--muted); font-size: 14px; }
+    .grid-2 { display: grid; grid-template-columns: 1.2fr 1fr; gap: 18px; align-items: start; }
+    .grid-equal { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; align-items: start; }
+    .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; }
+    .grid-4 { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 14px; }
+    @media (max-width: 960px) { .grid-2, .grid-equal { grid-template-columns: 1fr; } }
+
+    /* Interactive Workflow Nodes */
+    .arch-flow { display: flex; flex-direction: column; gap: 10px; }
+    .stage-node {
+      border: 1px solid var(--border); border-radius: 12px; padding: 13px 16px;
+      background: var(--bg-elev); cursor: pointer; transition: all 0.15s ease;
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    }
+    .stage-node:hover { border-color: var(--accent); transform: translateX(3px); }
+    .stage-node.selected {
+      border-color: var(--accent); background: var(--accent-soft);
+      box-shadow: 0 0 0 1px var(--accent);
+    }
+    .stage-left { display: flex; align-items: center; gap: 12px; }
+    .stage-num {
+      width: 30px; height: 30px; border-radius: 8px; display: inline-flex; flex-shrink: 0;
+      align-items: center; justify-content: center; font-weight: 800; font-size: 13px;
+      background: var(--accent-soft); color: var(--accent);
+    }
+    .pill {
+      display: inline-flex; align-items: center; padding: 3px 9px; border-radius: 999px;
+      font-size: 11.5px; font-weight: 700; letter-spacing: 0.02em; white-space: nowrap;
+    }
+    .pill-blue { background: var(--accent-soft); color: var(--accent); }
+    .pill-green { background: var(--emerald-soft); color: var(--emerald); }
+    .pill-amber { background: var(--amber-soft); color: var(--amber); }
+    .pill-rose { background: var(--rose-soft); color: var(--rose); }
+    .pill-violet { background: var(--violet-soft); color: var(--violet); }
+
+    /* Tables */
+    .table-wrap { overflow-x: auto; border-radius: 10px; border: 1px solid var(--border); }
+    table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+    th, td { padding: 11px 14px; text-align: left; border-bottom: 1px solid var(--border); vertical-align: top; }
+    th { background: var(--bg-elev); font-weight: 700; color: var(--text); font-size: 12.5px; text-transform: uppercase; letter-spacing: 0.04em; }
+    tr:last-child td { border-bottom: none; }
+    tr:hover td { background: var(--card-hover); }
+
+    /* Code Blocks */
+    .code-box {
+      position: relative; background: var(--code-bg); color: var(--code-text);
+      border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12.5px; line-height: 1.55; overflow-x: auto; margin: 10px 0;
+    }
+    .code-box pre { margin: 0; white-space: pre; }
+    .copy-btn {
+      position: absolute; top: 8px; right: 8px;
+      background: rgba(255, 255, 255, 0.08); color: #cbd5e1; border: 1px solid rgba(255,255,255,0.16);
+      border-radius: 6px; padding: 4px 9px; font-size: 11px; cursor: pointer;
+    }
+    .copy-btn:hover { background: rgba(56, 189, 248, 0.25); color: #fff; }
+    code.inline {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12.5px; padding: 2px 6px; border-radius: 5px;
+      background: var(--bg-elev); border: 1px solid var(--border); color: var(--accent);
+    }
+
+    /* Interactive Simulator Buttons */
+    .sim-btns { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0 14px; }
+    .sim-btn {
+      background: var(--bg-elev); color: var(--text); border: 1px solid var(--border);
+      padding: 7px 12px; border-radius: 8px; font-size: 12.5px; font-weight: 600; cursor: pointer;
+    }
+    .sim-btn.active, .sim-btn:hover { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
+    .callout {
+      border-left: 3px solid var(--accent); background: var(--bg-elev);
+      padding: 12px 15px; border-radius: 0 10px 10px 0; font-size: 13.5px; margin: 12px 0;
+    }
+    ul.tight { margin: 8px 0 0; padding-left: 18px; font-size: 13.8px; }
+    ul.tight li { margin-bottom: 6px; }
+    svg text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div>
+        <div class="eyebrow">Google ADK 2.15+ &bull; Auto-Ontology &bull; Self-Learning NL2SQL</div>
+        <h1>Enterprise Auto-Ontology &amp; Self-Learning NL2SQL Platform</h1>
+        <p class="subtitle">
+          Detailed architectural specification &amp; operator user guide for <code class="inline">adk-auto-ontology-nl2sql</code>:
+          a multi-provider (<code class="inline">Databricks</code>, <code class="inline">Snowflake</code>, <code class="inline">PostgreSQL</code>, <code class="inline">DuckDB</code>),
+          zero-cold-start Auto-Ontology, grain-safe, and continually self-learning NL2SQL agent runtime built natively on Google ADK 2.15 Graph <code class="inline">Workflow</code>.
+        </p>
+      </div>
+      <div style="display:flex; gap:8px; align-items:center;">
+        <button class="btn" id="themeToggle" onclick="toggleTheme()">Switch to Light Theme</button>
+      </div>
+    </header>
+
+    <!-- Top KPI Bar -->
+    <div class="stats-bar">
+      <div class="stat">
+        <div class="k">ADK 2.15.1</div>
+        <div class="l">Native Graph <code class="inline">Workflow</code> + <code class="inline">@node</code></div>
+      </div>
+      <div class="stat">
+        <div class="k">2.12 ms</div>
+        <div class="l">84-Table PPR + Steiner Subgraph Prune</div>
+      </div>
+      <div class="stat">
+        <div class="k">22.8 ms</div>
+        <div class="l">Tier-0 Skeleton Cache (0 LLM Calls)</div>
+      </div>
+      <div class="stat">
+        <div class="k">96.88%</div>
+        <div class="l">BIRD &amp; 11-Table Chinook Recall@8</div>
+      </div>
+      <div class="stat">
+        <div class="k">4 Scopes</div>
+        <div class="l">Private &rarr; Candidate &rarr; Tenant &rarr; Portable</div>
+      </div>
+      <div class="stat">
+        <div class="k">10 / 10</div>
+        <div class="l">Pytest Suites Passing &bull; 0 Ruff Errors</div>
+      </div>
+    </div>
+
+    <!-- Navigation Tabs -->
+    <nav class="tabs">
+      <button class="tab-btn active" onclick="openTab(event, 'tab-overview')">1. Architecture &amp; ADK Workflow</button>
+      <button class="tab-btn" onclick="openTab(event, 'tab-ontology')">2. Auto-Ontology &amp; Grain Linter</button>
+      <button class="tab-btn" onclick="openTab(event, 'tab-adapters')">3. Multi-Provider &amp; Federation</button>
+      <button class="tab-btn" onclick="openTab(event, 'tab-learning')">4. Self-Learning &amp; Memory Scopes</button>
+      <button class="tab-btn" onclick="openTab(event, 'tab-benchmarks')">5. Benchmarks &amp; BIRD Harness</button>
+      <button class="tab-btn" onclick="openTab(event, 'tab-guide')">6. User Guide, SDK &amp; REST API</button>
+    </nav>
+
+    <!-- ================================================================== -->
+    <!-- TAB 1: OVERVIEW & GOOGLE ADK 2.15 WORKFLOW                         -->
+    <!-- ================================================================== -->
+    <section id="tab-overview" class="panel active">
+      <div class="card">
+        <h2>3-Plane System Topology</h2>
+        <p class="muted">
+          Unlike space-siloed tools that stuff raw DDL into prompts or burn 4+ sequential MCP tool calls per turn,
+          <code class="inline">adk-auto-ontology-nl2sql</code> decouples offline/event-driven ontology induction (Plane 1),
+          sub-millisecond grounded ADK graph execution (Plane 2), and governed self-learning promotion (Plane 3).
+        </p>
+        <div style="overflow-x:auto; padding: 8px 0;">
+          <svg viewBox="0 0 1120 330" width="100%" style="min-width:860px; display:block;">
+            <defs>
+              <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8" />
+              </marker>
+            </defs>
+            <!-- Plane 1 -->
+            <rect x="14" y="18" width="330" height="294" rx="14" fill="rgba(56,189,248,0.06)" stroke="#283652" stroke-width="1.5"/>
+            <text x="32" y="46" fill="#38bdf8" font-size="13" font-weight="800">PLANE 1: AUTO-ONTOLOGY INDUCTION</text>
+            <rect x="32" y="64" width="294" height="52" rx="9" fill="#162033" stroke="#283652"/>
+            <text x="46" y="86" fill="#e5edf8" font-size="12.5" font-weight="700">Catalog DDL + Lineage + Sketches</text>
+            <text x="46" y="104" fill="#93a4bf" font-size="11">information_schema, table_lineage, NDV, top-k values</text>
+
+            <rect x="32" y="128" width="294" height="52" rx="9" fill="#162033" stroke="#283652"/>
+            <text x="46" y="150" fill="#e5edf8" font-size="12.5" font-weight="700">QUERY_HISTORY AST &amp; SQL Join Prober</text>
+            <text x="46" y="168" fill="#93a4bf" font-size="11">Mines 1:1/N:1/1:N grain, mandatory filters &amp; probes joins</text>
+
+            <rect x="32" y="194" width="294" height="98" rx="9" fill="#111827" stroke="#38bdf8" stroke-width="1.4"/>
+            <text x="46" y="218" fill="#38bdf8" font-size="12.5" font-weight="800">4-Tier EnterpriseOntologyGraph</text>
+            <text x="46" y="238" fill="#e5edf8" font-size="11.5">&bull; PhysicalAssetNode &amp; JoinEdge (1:N aware)</text>
+            <text x="46" y="256" fill="#e5edf8" font-size="11.5">&bull; CanonicalMetric (SQLGlot IR) &amp; Concepts</text>
+            <text x="46" y="274" fill="#34d399" font-size="11.5">&bull; Cert Weights: Certified 1.2x | Verified 1.0x</text>
+
+            <!-- Plane 2 -->
+            <rect x="380" y="18" width="385" height="294" rx="14" fill="rgba(129,140,248,0.07)" stroke="#283652" stroke-width="1.5"/>
+            <text x="398" y="46" fill="#818cf8" font-size="13" font-weight="800">PLANE 2: GOOGLE ADK 2.15 GRAPH WORKFLOW</text>
+
+            <rect x="398" y="64" width="348" height="54" rx="9" fill="#162033" stroke="#34d399"/>
+            <text x="412" y="86" fill="#34d399" font-size="12.5" font-weight="700">@node tier0_and_context_grounder (&lt;3 ms)</text>
+            <text x="412" y="104" fill="#93a4bf" font-size="11">O(1) Skeleton Cache (&rarr; 0 LLM calls) OR PPR Subgraph</text>
+
+            <rect x="398" y="134" width="348" height="74" rx="9" fill="#162033" stroke="#818cf8"/>
+            <text x="412" y="156" fill="#e5edf8" font-size="12.5" font-weight="700">LlmAgent: sql_generator + ADK Callbacks</text>
+            <text x="412" y="174" fill="#93a4bf" font-size="11">&bull; before_model: Dialect + Pruned Subgraph + Memory</text>
+            <text x="412" y="192" fill="#fbbf24" font-size="11">&bull; before_tool: 1:N Fan-Out Linter + RBAC + EXPLAIN Gate</text>
+
+            <rect x="398" y="224" width="348" height="68" rx="9" fill="#162033" stroke="#283652"/>
+            <text x="412" y="246" fill="#e5edf8" font-size="12.5" font-weight="700">@node semantic_execution_critic (&lt;2 ms)</text>
+            <text x="412" y="264" fill="#93a4bf" font-size="11">0-row sketch probe &rarr; repair loop OR verified &rarr; publish</text>
+            <text x="412" y="280" fill="#38bdf8" font-size="11">FederatedQueryExecutor (Databricks + Snowflake Arrow)</text>
+
+            <!-- Plane 3 -->
+            <rect x="800" y="18" width="306" height="294" rx="14" fill="rgba(52,211,153,0.06)" stroke="#283652" stroke-width="1.5"/>
+            <text x="818" y="46" fill="#34d399" font-size="13" font-weight="800">PLANE 3: SHARABLE SELF-LEARNING</text>
+
+            <rect x="818" y="64" width="270" height="64" rx="9" fill="#162033" stroke="#283652"/>
+            <text x="832" y="86" fill="#e5edf8" font-size="12.5" font-weight="700">GeneralizabilityEngine</text>
+            <text x="832" y="104" fill="#93a4bf" font-size="11">sqlglot.diff() + PII Scrubber + Slot</text>
+            <text x="832" y="119" fill="#93a4bf" font-size="11">Masking &amp; Portable AST De-Identification</text>
+
+            <rect x="818" y="142" width="270" height="72" rx="9" fill="#162033" stroke="#34d399"/>
+            <text x="832" y="164" fill="#34d399" font-size="12.5" font-weight="700">SharedLearningMemoryService</text>
+            <text x="832" y="182" fill="#e5edf8" font-size="11">Native ADK BaseMemoryService + Bridge</text>
+            <text x="832" y="199" fill="#93a4bf" font-size="11">PRIVATE | CANDIDATE | TENANT | PORTABLE</text>
+
+            <rect x="818" y="228" width="270" height="64" rx="9" fill="#162033" stroke="#c084fc"/>
+            <text x="832" y="250" fill="#c084fc" font-size="12.5" font-weight="700">SleepTimeFlywheel</text>
+            <text x="832" y="268" fill="#93a4bf" font-size="11">Shadow Eval Gate + Drift AST Auto-Healer</text>
+            <text x="832" y="283" fill="#93a4bf" font-size="11">+ Zero-Label DPO &amp; Retriever Datasets</text>
+
+            <!-- Connectors -->
+            <line x1="326" y1="242" x2="396" y2="95" stroke="#38bdf8" stroke-width="1.8" marker-end="url(#arrow)"/>
+            <line x1="746" y1="256" x2="816" y2="96" stroke="#38bdf8" stroke-width="1.8" marker-end="url(#arrow)"/>
+            <line x1="818" y1="178" x2="748" y2="92" stroke="#34d399" stroke-width="1.6" stroke-dasharray="5,4" marker-end="url(#arrow)"/>
+          </svg>
+        </div>
+      </div>
+
+      <!-- Interactive ADK 2.15 Graph Node Inspector -->
+      <div class="grid-2">
+        <div class="card">
+          <h2>Interactive ADK 2.15 <code class="inline">Workflow</code> Graph Inspector</h2>
+          <p class="muted">Click any node in <code class="inline">enterprise_nl2sql_workflow</code> (<code class="inline">src/adk_nl2sql/agents/runtime.py</code>) to inspect its ADK primitive, routing edges, session state contract, and latency budget.</p>
+          <div class="arch-flow">
+            <div class="stage-node selected" onclick="selectStage(0, this)">
+              <div class="stage-left">
+                <span class="stage-num">1</span>
+                <div>
+                  <strong>tier0_and_context_grounder</strong>
+                  <div class="muted" style="font-size:12.5px;">ADK <code class="inline">@node</code> &bull; O(1) Template Gate + PPR Subgraph</div>
+                </div>
+              </div>
+              <span class="pill pill-green">~2.5 ms &bull; 0 LLM</span>
+            </div>
+            <div class="stage-node" onclick="selectStage(1, this)">
+              <div class="stage-left">
+                <span class="stage-num">2</span>
+                <div>
+                  <strong>sql_generator (+ before_model &amp; before_tool)</strong>
+                  <div class="muted" style="font-size:12.5px;">ADK <code class="inline">LlmAgent</code> &bull; Dialect SQL + Zero-Overhead Abstention</div>
+                </div>
+              </div>
+              <span class="pill pill-blue">1 LLM Pass</span>
+            </div>
+            <div class="stage-node" onclick="selectStage(2, this)">
+              <div class="stage-left">
+                <span class="stage-num">3</span>
+                <div>
+                  <strong>ast_grain_and_cost_guardrail</strong>
+                  <div class="muted" style="font-size:12.5px;"><code class="inline">before_tool_callback</code> &bull; 1:N Fan-Out + RBAC + EXPLAIN</div>
+                </div>
+              </div>
+              <span class="pill pill-amber">&lt;1 ms Gate</span>
+            </div>
+            <div class="stage-node" onclick="selectStage(3, this)">
+              <div class="stage-left">
+                <span class="stage-num">4</span>
+                <div>
+                  <strong>semantic_execution_critic</strong>
+                  <div class="muted" style="font-size:12.5px;">ADK <code class="inline">@node</code> &bull; 0-Row Sketch Probe &amp; Conditional Loop</div>
+                </div>
+              </div>
+              <span class="pill pill-violet">&lt;2 ms &bull; 0 LLM</span>
+            </div>
+            <div class="stage-node" onclick="selectStage(4, this)">
+              <div class="stage-left">
+                <span class="stage-num">5</span>
+                <div>
+                  <strong>learning_publisher</strong>
+                  <div class="muted" style="font-size:12.5px;">ADK <code class="inline">@node</code> &bull; AST Diff, Auto-Share &amp; DPO Telemetry</div>
+                </div>
+              </div>
+              <span class="pill pill-green">&lt;2 ms &bull; Async</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="card" id="stageDetailCard">
+          <!-- Populated dynamically by selectStage() -->
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Head-to-Head Enterprise Capability Matrix</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Dimension</th>
+                <th>Databricks AI/BI Genie</th>
+                <th>Snowflake Cortex Analyst</th>
+                <th>adk-auto-ontology-nl2sql (Google ADK 2.15)</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Schema Scale</strong></td>
+                <td>Hard cap of <strong>50 tables/views</strong> &amp; 100 instructions per Space</td>
+                <td>Bound to manually authored Semantic YAML per stage</td>
+                <td><strong>1,000+ tables</strong> via <code class="inline">~2.1 ms</code> Personalized PageRank + Steiner join-tree pruning</td>
+              </tr>
+              <tr>
+                <td><strong>Ontology Setup</strong></td>
+                <td>Manual Metric Views, PK/FK DDL, &amp; Space example SQL</td>
+                <td>Manual <code class="inline">semantic_model.yaml</code> authoring</td>
+                <td><strong>Zero-cold-start Auto-Ontology</strong> from DDL + <code class="inline">QUERY_HISTORY</code> ASTs + SQL join probes + bi-sync to both YAMLs</td>
+              </tr>
+              <tr>
+                <td><strong>1:N Fan-Out Protection</strong></td>
+                <td>Can execute valid SQL that multiplies <code class="inline">SUM()</code> across <code class="inline">1:N</code> joins</td>
+                <td>Safe only inside pre-declared Semantic Views</td>
+                <td><strong>Deterministic <code class="inline">sqlglot</code> <code class="inline">JOIN_FANOUT_TRAP</code> Linter</strong> enforces CTE pre-aggregation before compute</td>
+              </tr>
+              <tr>
+                <td><strong>Cross-Cloud Queries</strong></td>
+                <td>Unity Catalog bound</td>
+                <td>Snowflake bound</td>
+                <td><strong>Parallel Arrow Pushdown + DuckDB Federation</strong> across Databricks, Snowflake, &amp; Postgres in one query</td>
+              </tr>
+              <tr>
+                <td><strong>Self-Learning &amp; Sharing</strong></td>
+                <td>Manual curator updates</td>
+                <td>Manual <code class="inline">verified_queries</code> edits</td>
+                <td><strong>Automatic 4-Scope Promotion</strong> (<code class="inline">PRIVATE</code> &rarr; <code class="inline">CANDIDATE</code> &rarr; <code class="inline">TENANT_SHARED</code> &rarr; schema-free <code class="inline">PORTABLE_PLAYBOOK</code>)</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================================================================== -->
+    <!-- TAB 2: AUTO-ONTOLOGY & DETERMINISTIC GRAIN LINTER                  -->
+    <!-- ================================================================== -->
+    <section id="tab-ontology" class="panel">
+      <div class="grid-equal">
+        <div class="card">
+          <h2>Auto-Ontology Induction Pipeline (<code class="inline">AutoOntologyInducer</code>)</h2>
+          <p class="muted">Automatically constructs a versioned 4-tier semantic graph across all registered providers with zero manual Space configuration:</p>
+          <ul class="tight">
+            <li><strong>1. Structural &amp; Lineage Authority Scoring</strong>: Harvests tables, columns, PK/FKs, and lineage edges (<code class="inline">system.access.table_lineage</code> / <code class="inline">ACCESS_HISTORY</code>), ranking <code class="inline">METRIC_VIEW (1.0) &gt; GOLD (0.90) &gt; SILVER (0.65) &gt; BRONZE (0.35)</code>.</li>
+            <li><strong>2. Empirical <code class="inline">QUERY_HISTORY</code> AST Mining</strong>: Parses historical analyst/BI SQL via <code class="inline">sqlglot</code> to discover empirical join paths, mandatory soft-delete predicates (<code class="inline">&ge;60%</code> weighted frequency, e.g. <code class="inline">is_deleted = FALSE</code>), and certified <code class="inline">CanonicalMetric</code> expressions.</li>
+            <li><strong>3. Statistical Sketching &amp; Exact Grain Inference</strong>: Profiles column distinctness (<code class="inline">NDV</code>), null ratios, and top categorical values (<code class="inline">'EU_MEA'</code>, <code class="inline">'EU_DACH'</code>), classifying every join edge as <code class="inline">1:1</code>, <code class="inline">N:1</code>, <code class="inline">1:N</code>, or <code class="inline">M:N</code>.</li>
+            <li><strong>4. Empirical SQL Join-Probe Validation</strong>: Executes bounded <code class="inline">LIMIT 500</code> join overlap checks on undeclared <code class="inline">*_id</code> candidates, pruning false-positive homonym columns (<code class="inline">0</code> matching keys) and upgrading real links to <code class="inline">sql_join_probed (VERIFIED)</code>.</li>
+            <li><strong>5. Certification-Weighted PPR + Steiner Pruning</strong>: Scales NetworkX graph weights by <code class="inline">CERTIFIED (1.20x)</code>, <code class="inline">VERIFIED (1.00x)</code>, <code class="inline">DRAFT (0.75x)</code>, and connects multi-table anchors via weighted shortest Steiner paths so bridge tables are never dropped.</li>
+          </ul>
+        </div>
+
+        <div class="card">
+          <h2>Interactive AST &amp; Grain Guardrail Simulator</h2>
+          <p class="muted">Select a SQL candidate below to see what <code class="inline">DeterministicSqlAstLinter</code> &amp; <code class="inline">sql_generator</code> do in <code class="inline">&lt;1 ms</code> before warehouse execution:</p>
+          <div class="sim-btns">
+            <button class="sim-btn active" onclick="runLintSim(0, this)">1:N Fan-Out Trap</button>
+            <button class="sim-btn" onclick="runLintSim(1, this)">Safe CTE Pre-Agg</button>
+            <button class="sim-btn" onclick="runLintSim(2, this)">Missing Soft-Delete</button>
+            <button class="sim-btn" onclick="runLintSim(3, this)">RBAC Violation</button>
+            <button class="sim-btn" onclick="runLintSim(4, this)">Out-of-Domain Abstain</button>
+          </div>
+          <div id="lintSimOutput"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================================================================== -->
+    <!-- TAB 3: MULTI-PROVIDER ADAPTERS & CROSS-CLOUD FEDERATION            -->
+    <!-- ================================================================== -->
+    <section id="tab-adapters" class="panel">
+      <div class="card">
+        <h2>Hexagonal <code class="inline">DataPlatformPort(ABC)</code> Adapter Matrix</h2>
+        <p class="muted">
+          The Google ADK agent workflow, Ontology Graph, and Self-Learning Memory store expressions in
+          <strong>dialect-neutral <code class="inline">sqlglot</code> Canonical IR</strong> and never import engine-specific drivers directly.
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Adapter Class</th>
+                <th>Catalog &amp; Lineage Telemetry</th>
+                <th>Semantic Bi-Sync Format</th>
+                <th>Dry-Run Cost / Plan Gate</th>
+                <th>Zero-Trust OBO Governance</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code class="inline">DatabricksUnityAdapter</code></td>
+                <td><code class="inline">system.information_schema</code>, <code class="inline">system.query.history</code>, <code class="inline">system.access.table_lineage</code></td>
+                <td>Unity Catalog <strong>Metric Views YAML</strong> (<code class="inline">version: 0.1</code>, <code class="inline">MEASURE()</code>)</td>
+                <td><code class="inline">EXPLAIN COST</code> (<code class="inline">sizeInBytes</code> &amp; partition filter check)</td>
+                <td>Caller OAuth &rarr; <code class="inline">/api/2.0/sql/statements</code> (UC Row Filters &amp; Masks)</td>
+              </tr>
+              <tr>
+                <td><code class="inline">SnowflakeCortexAdapter</code></td>
+                <td><code class="inline">ACCOUNT_USAGE.TABLES</code>, <code class="inline">QUERY_HISTORY</code>, <code class="inline">ACCESS_HISTORY</code></td>
+                <td>Snowflake Cortex <strong><code class="inline">semantic_model.yaml</code></strong> (<code class="inline">logical_tables</code>, <code class="inline">measures</code>)</td>
+                <td><code class="inline">EXPLAIN USING JSON</code> (<code class="inline">bytesAssigned</code> &amp; micro-partition pruning ratio)</td>
+                <td>External OAuth Bearer + Role scoping &rarr; <code class="inline">/api/v2/statements</code></td>
+              </tr>
+              <tr>
+                <td><code class="inline">PostgresRlsAdapter</code></td>
+                <td><code class="inline">pg_catalog</code>, <code class="inline">pg_stat_statements</code>; auto-lowers <code class="inline">QUALIFY</code> to subquery</td>
+                <td>SQL Semantic Views</td>
+                <td><code class="inline">EXPLAIN (FORMAT JSON)</code></td>
+                <td><code class="inline">SET LOCAL app.tenant_id</code> &amp; <code class="inline">app.user_id</code> (<code class="inline">NOBYPASSRLS</code>)</td>
+              </tr>
+              <tr>
+                <td><code class="inline">DuckDBAdapter</code></td>
+                <td><code class="inline">information_schema</code> + native stdlib <code class="inline">sqlite3</code> <code class="inline">.sqlite</code> PK/FK loader</td>
+                <td>Canonical YAML</td>
+                <td><code class="inline">EXPLAIN (FORMAT JSON)</code> cardinality cap</td>
+                <td>Asset ACL guard + isolated in-memory OLAP cursor</td>
+              </tr>
+              <tr>
+                <td><code class="inline">OsiSemanticInterchangeAdapter</code></td>
+                <td>Open Semantic Interchange (<code class="inline">NVIDIA/auto-ontology</code> JSON/YAML &amp; <code class="inline">/api/model/export</code>)</td>
+                <td>OSI <code class="inline">1.0</code> YAML / JSON (<code class="inline">GET /v1/ontology/osi</code>)</td>
+                <td>N/A (Metadata boundary adapter)</td>
+                <td>Preserves <code class="inline">OntologyCertStatus</code> (<code class="inline">draft/verified/certified</code>)</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Cross-Provider Federated Query Execution (<code class="inline">FederatedQueryExecutor</code>)</h2>
+        <p class="muted">
+          When an executive question spans multiple platforms (e.g., <code class="inline">databricks_lakehouse.fact_orders</code> joined with
+          <code class="inline">snowflake_finance.cloud_usage_telemetry</code> on <code class="inline">enterprise_id</code>)—something neither Genie nor Cortex Analyst can execute alone:
+        </p>
+        <div class="grid-3" style="margin-top:12px;">
+          <div class="stat">
+            <span class="pill pill-blue">Step 1: AST Binding</span>
+            <p class="muted" style="margin:8px 0 0;">Parses the generated SQL AST, excludes CTE aliases, and resolves every base table's owning <code class="inline">provider_id</code> via <code class="inline">ProviderRegistry</code>.</p>
+          </div>
+          <div class="stat">
+            <span class="pill pill-violet">Step 2: Concurrent OBO Pushdown</span>
+            <p class="muted" style="margin:8px 0 0;">Dispatches pushdown queries concurrently via <code class="inline">asyncio.gather</code> using the caller's <code class="inline">AuthPrincipal</code>, streaming back <code class="inline">pyarrow.Table</code> batches.</p>
+          </div>
+          <div class="stat">
+            <span class="pill pill-green">Step 3: Ephemeral DuckDB Join</span>
+            <p class="muted" style="margin:8px 0 0;">Registers Arrow tables into an ephemeral <code class="inline">DuckDBAdapter</code>, rewrites table nodes in the AST, and executes the cross-cloud join in milliseconds.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================================================================== -->
+    <!-- TAB 4: SHARABLE SELF-LEARNING & MEMORY SCOPES                      -->
+    <!-- ================================================================== -->
+    <section id="tab-learning" class="panel">
+      <div class="card">
+        <h2>4-Scope Generalizability &amp; Automatic Safe Sharing</h2>
+        <p class="muted">
+          Naive NL2SQL systems dump raw <code class="inline">(question, SQL)</code> pairs into a global vector store—causing PII leaks, scope collisions, and schema rot.
+          Here, <code class="inline">GeneralizabilityEngine</code> runs <code class="inline">sqlglot.diff(failed_ast, verified_ast)</code> and routes every learned artifact into one of four strict governance scopes inside <code class="inline">SharedLearningMemoryService(BaseMemoryService)</code>:
+        </p>
+        <div class="grid-4" style="margin-top:14px;">
+          <div class="stat">
+            <span class="pill pill-rose">1. PRIVATE_USER</span>
+            <div style="font-weight:700; margin:8px 0 4px;">user:{tenant}:{user_id}</div>
+            <div class="muted" style="font-size:13px;">Triggered whenever PII, emails, or user-bound columns (<code class="inline">rep_email</code>, <code class="inline">owner_id</code>) appear. Strictly isolated to that single user.</div>
+          </div>
+          <div class="stat">
+            <span class="pill pill-amber">2. TENANT_CANDIDATE</span>
+            <div style="font-weight:700; margin:8px 0 4px;">Bucket-2 Quarantine</div>
+            <div class="muted" style="font-size:13px;">Uncorroborated semantic edits (e.g., <em>"exclude sandbox accounts"</em>). Auto-promotes once <strong>k &ge; 2</strong> analysts corroborate OR <code class="inline">SleepTimeFlywheel</code> shadow eval passes with 0 regressions.</div>
+          </div>
+          <div class="stat">
+            <span class="pill pill-green">3. TENANT_SHARED</span>
+            <div style="font-weight:700; margin:8px 0 4px;">domain:{tenant}:shared</div>
+            <div class="muted" style="font-size:13px;">Execution-verified schema facts: <code class="inline">1:N</code> CTE pre-agg rules, sketch value mappings (<code class="inline">'DACH' &rarr; 'EU_DACH'</code>), and O(1) slot-masked <code class="inline">VERIFIED_TEMPLATE</code>s. Shared immediately across the tenant!</div>
+          </div>
+          <div class="stat">
+            <span class="pill pill-violet">4. PORTABLE_PLAYBOOK</span>
+            <div style="font-weight:700; margin:8px 0 4px;">global:portable_playbooks</div>
+            <div class="muted" style="font-size:13px;">Strips <strong>100%</strong> of table names, column names, and literals into anonymized <code class="inline">__TBL_1__</code> / <code class="inline">__COL_1__</code> canonical <code class="inline">sqlglot</code> AST skeletons—sharable across tenants &amp; DB engines!</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="grid-equal">
+        <div class="card">
+          <h2>De-Identified Cross-Engine Playbook Example</h2>
+          <p class="muted">When Alice's query on <strong>Databricks</strong> repairs a <code class="inline">1:N</code> fan-out trap, <code class="inline">deidentify_to_portable_playbook()</code> emits this zero-leakage structural AST for any team on <strong>Snowflake</strong> or <strong>Postgres</strong>:</p>
+          <div class="code-box">
+            <pre>-- Concrete Databricks SQL (Tenant A - Never leaves Tenant A):
+WITH promo_agg AS (
+  SELECT order_id, SUM(discount_amt) AS total_discount
+  FROM fact_orders_promotions GROUP BY order_id
+)
+SELECT c.region_code, SUM(f.net_amount) AS net_revenue
+FROM fact_orders f
+JOIN dim_customers c ON f.customer_id = c.customer_id
+LEFT JOIN promo_agg p ON f.order_id = p.order_id
+WHERE c.region_code = 'EU_MEA'
+GROUP BY c.region_code;
+
+-- Auto-Extracted Global PORTABLE_PLAYBOOK (Zero Schema/Data Leakage):
+WITH promo_agg AS (
+  SELECT __COL_1__, SUM(__COL_2__) AS total_discount
+  FROM __TBL_1__ GROUP BY __COL_1__
+)
+SELECT c.__COL_3__, SUM(f.__COL_4__) AS net_revenue
+FROM __TBL_2__ AS f
+JOIN __TBL_3__ AS c ON f.__COL_5__ = c.__COL_5__
+LEFT JOIN promo_agg AS p ON f.__COL_1__ = p.__COL_1__
+WHERE c.__COL_3__ = '__STR_LIT__'
+GROUP BY c.__COL_3__</pre>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>Sleep-Time Flywheel &amp; Composite Memory Bridge</h2>
+          <ul class="tight">
+            <li><strong>Tier-0 Skeleton Fast-Path (<code class="inline">~22 ms</code>)</strong>: Questions are normalized into typed slots (<code class="inline">"what was net revenue in __SLOT_VAL_REGION_CODE__ in __SLOT_YEAR_0__"</code>). Subsequent turns by any authorized user bind slots, verify RBAC &amp; AST lint, and execute with <strong>0 LLM calls</strong>.</li>
+            <li><strong>Lineage-Guided Schema Drift Self-Healing</strong>: <code class="inline">SleepTimeFlywheel.handle_schema_drift()</code> transforms cached <code class="inline">sqlglot</code> ASTs automatically when upstream columns are renamed (<code class="inline">net_amount &rarr; net_revenue_usd</code>), dry-runs against the provider, and invalidates dropped-column templates cleanly.</li>
+            <li><strong>Zero-Label Parametric Datasets</strong>: Automatically harvests <code class="inline">(attempt_1_failed, attempt_k_verified)</code> <strong>DPO SQL pairs</strong> and retrieved-vs-AST-used <strong>Contrastive Retriever hard negatives</strong>.</li>
+            <li><strong>Optional <code class="inline">agentic-composite-memory</code> Bridge</strong>: Pass <code class="inline">composite_bridge=CompositeMemoryService(...)</code> or <code class="inline">RemoteCompositeMemoryService(...)</code> to mirror <code class="inline">p:UserPreference</code>, <code class="inline">p:EpisodicLesson</code>, <code class="inline">p:CandidateConcept</code>, and <code class="inline">p:PolicyGuardrail</code> across multi-app ADK deployments.</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================================================================== -->
+    <!-- TAB 5: BENCHMARKS & OFFICIAL BIRD / SPIDER HARNESS                 -->
+    <!-- ================================================================== -->
+    <section id="tab-benchmarks" class="panel">
+      <div class="card">
+        <h2>Verified Multi-Provider &amp; Self-Learning Benchmark (<code class="inline">benchmarks/run_enterprise_benchmark.py</code>)</h2>
+        <p class="muted">Measured across an <strong>84-table catalog</strong> (exceeding Genie's 50-table Space ceiling) spanning <code class="inline">DatabricksUnityAdapter</code> + <code class="inline">SnowflakeCortexAdapter</code>: Personalized PageRank prunes 84 tables &rarr; 4 connected tables in <strong>2.12 ms</strong>.</p>
+        <div class="table-wrap" style="margin-top:12px;">
+          <table>
+            <thead>
+              <tr>
+                <th>Benchmark Stage</th>
+                <th>Caller</th>
+                <th>Execution Path</th>
+                <th>LLM Iterations</th>
+                <th>Latency</th>
+                <th>Verified Outcome</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>1. Cold 1:N Fan-Out Query</strong></td>
+                <td><code class="inline">alice</code></td>
+                <td><span class="pill pill-amber">tier2_self_repaired</span></td>
+                <td>2</td>
+                <td>157.2 ms</td>
+                <td>Blocks <code class="inline">JOIN_FANOUT_TRAP</code>, repairs via CTE (<code class="inline">8000.0</code> exact rev), auto-shares 3 artifacts</td>
+              </tr>
+              <tr>
+                <td><strong>2. Warm New Dimension Query</strong></td>
+                <td><code class="inline">bob</code></td>
+                <td><span class="pill pill-blue">tier1_single_pass</span></td>
+                <td>1</td>
+                <td><strong>57.1 ms</strong></td>
+                <td>Applies Alice's auto-shared CTE grain rule on 1st pass (<strong>2.75&times; faster</strong>)</td>
+              </tr>
+              <tr>
+                <td><strong>3. Cold 0-Row Value Repair</strong></td>
+                <td><code class="inline">alice</code></td>
+                <td><span class="pill pill-amber">tier2_self_repaired</span></td>
+                <td>2</td>
+                <td>68.2 ms</td>
+                <td>Critic resolves <code class="inline">'DACH' &rarr; 'EU_DACH'</code> via sketch &amp; shares value alias + template</td>
+              </tr>
+              <tr>
+                <td><strong>4. Parameterized Skeleton Hit</strong></td>
+                <td><code class="inline">bob</code></td>
+                <td><span class="pill pill-green">tier0_template_cache</span></td>
+                <td><strong>0</strong></td>
+                <td><strong>22.8 ms</strong></td>
+                <td>Binds <code class="inline">"EMEA in 2025"</code> into shared template with <strong>0 LLM calls</strong> (<strong>~7&times; faster</strong>)</td>
+              </tr>
+              <tr>
+                <td><strong>5. Cross-Cloud Federation</strong></td>
+                <td><code class="inline">alice</code></td>
+                <td><span class="pill pill-violet">federated_multi_db</span></td>
+                <td>1</td>
+                <td>94.6 ms</td>
+                <td>Concurrent PyArrow pushdown across <code class="inline">databricks_lakehouse</code> + <code class="inline">snowflake_finance</code></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Official BIRD Mini-Dev &amp; Public Chinook SQLite Harness (<code class="inline">benchmarks/bird_spider_harness.py</code>)</h2>
+        <p class="muted">
+          Evaluates <code class="inline">EnterpriseNL2SQLAgentEngine</code> against public <strong>BIRD</strong> (<code class="inline">.json</code> + <code class="inline">.sqlite</code>) and 11-table <strong>Chinook</strong> databases (achieving <strong>96.88% Subgraph Recall@8</strong> out-of-the-box) using two leakage-free protocols:
+        </p>
+        <div class="grid-equal" style="margin-top:12px;">
+          <div class="stat">
+            <h3>Protocol A: Static Leaderboard Mode</h3>
+            <p class="muted" style="margin:6px 0 0;">Fresh isolated <code class="inline">SharedLearningMemoryService</code> per question (<code class="inline">disable_tier0_cache=True</code>). Ontology induces strictly from DDL + column value sketches (zero gold SQL exposure). Reports official BIRD <strong>Exact EX</strong>, <strong>Soft Subset EX</strong>, and piecewise <strong>R-VES</strong> runtime efficiency.</p>
+          </div>
+          <div class="stat">
+            <h3>Protocol B: Continual Self-Learning Stream</h3>
+            <p class="muted" style="margin:6px 0 0;">Streams questions sequentially with persistent <code class="inline">SharedLearningMemoryService</code>—learning strictly from execution verification, fan-out guardrails, sketch value recovery, and template abstraction (zero gold-SQL leakage). Measures 1st-half vs. 2nd-half EX lift &amp; latency drop.</p>
+          </div>
+        </div>
+        <div class="code-box" style="margin-top:14px;">
+          <button class="copy-btn" onclick="copyCode(this)">Copy</button>
+          <pre># 1. Put GOOGLE_API_KEY in .env (gitignored) or ~/.secrets/gemini, then run live with cheapest Gemini Flash-Lite:
+python benchmarks/bird_spider_harness.py --suite combined --model cheapest-gemini --protocol both --verbose-items
+
+# 2. Run against an official downloaded BIRD Mini-Dev SQLite directory:
+python benchmarks/bird_spider_harness.py \
+  --bird-json path/to/mini_dev_sqlite.json \
+  --db-root path/to/dev_databases \
+  --model gemini-2.5-flash-lite \
+  --protocol both</pre>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================================================================== -->
+    <!-- TAB 6: COMPLETE USER GUIDE, SDK RECIPES & REST API                 -->
+    <!-- ================================================================== -->
+    <section id="tab-guide" class="panel">
+      <div class="card">
+        <h2>1. Cross-Platform Installation (macOS &amp; Windows)</h2>
+        <div class="code-box">
+          <button class="copy-btn" onclick="copyCode(this)">Copy</button>
+          <pre># Windows (PowerShell)
+uv venv .venv-win --python 3.12
+uv pip install --python .venv-win\Scripts\python.exe -e ".[dev]"
+.venv-win\Scripts\pytest.exe tests -v
+
+# macOS / Linux
+uv venv .venv-mac --python 3.12
+uv pip install --python .venv-mac/bin/python -e ".[dev]"
+.venv-mac/bin/pytest tests -v</pre>
+        </div>
+      </div>
+
+      <div class="grid-equal">
+        <div class="card">
+          <h2>2. Python SDK Quickstart (Auto-Ontology + ADK 2.15)</h2>
+          <div class="code-box">
+            <button class="copy-btn" onclick="copyCode(this)">Copy</button>
+            <pre>import asyncio
+from adk_nl2sql import (
+    AuthPrincipal,
+    AutoOntologyInducer,
+    DatabricksUnityAdapter,
+    EnterpriseNL2SQLAgentEngine,
+    ProviderRegistry,
+    SnowflakeCortexAdapter,
+)
+
+async def main() -> None:
+    registry = ProviderRegistry()
+    registry.register(
+        DatabricksUnityAdapter(
+            provider_id="databricks_prod",
+            workspace_url="https://adb-xxxx.azuredatabricks.net",
+            warehouse_id="0123456789abcdef",
+            default_catalog="main",
+        ),
+        is_default=True,
+    )
+    registry.register(
+        SnowflakeCortexAdapter(
+            provider_id="snowflake_fin",
+            account_url="https://xy12345.us-east-1.snowflakecomputing.com",
+            warehouse="COMPUTE_WH",
+            database="FINANCE_PROD",
+        )
+    )
+
+    # Induce 4-tier Ontology Graph across all providers
+    ontology = await AutoOntologyInducer(registry).induce()
+
+    # Build Google ADK 2.15 Graph Workflow Engine
+    engine = EnterpriseNL2SQLAgentEngine(
+        registry=registry,
+        ontology=ontology,
+        model="gemini-2.5-flash",  # or "auto"
+    )
+
+    caller = AuthPrincipal(
+        user_id="alice@company.com",
+        tenant_id="acme_prod",
+        allowed_catalogs=("main", "FINANCE_PROD"),
+        obo_token="eyJ...",  # End-user OBO OAuth token
+    )
+    resp = await engine.ask(
+        "What was net revenue by region with promotions in 2026?",
+        principal=caller,
+    )
+    print(resp.execution_path, resp.latency_ms, resp.sql)
+    print(resp.rows)
+
+asyncio.run(main())</pre>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>3. Teaching Feedback, Drift Healing &amp; Memory Bridge</h2>
+          <div class="code-box">
+            <button class="copy-btn" onclick="copyCode(this)">Copy</button>
+            <pre># A. Teach a domain rule (quarantined in TENANT_CANDIDATE until
+#    k >= 2 user consensus OR shadow eval gate passes; PII stays PRIVATE_USER)
+await engine.teach_feedback(
+    question="Total active customer ARR",
+    principal=caller,
+    accepted_sql="SELECT SUM(arr) FROM dim_customers WHERE is_sandbox = FALSE",
+    correction_note="Exclude sandbox accounts via is_sandbox = FALSE",
+)
+
+# B. Run Sleep-Time Shadow Eval Consolidation
+report = await engine.flywheel.run_shadow_gated_consolidation(
+    eval_cases=golden_cases,
+    query_runner=lambda q, p: engine.ask(q, principal=p).rows,
+)
+
+# C. Auto-Heal Cached ASTs &amp; Templates After Upstream Column Rename
+await engine.flywheel.handle_schema_drift(
+    asset_fqn="main.finance.fact_orders",
+    old_column="net_amount",
+    new_column="net_revenue_usd",
+)
+
+# D. Optional Bridge to `agentic-composite-memory`
+from agentic_composite_memory import RemoteCompositeMemoryService
+from adk_nl2sql import GeneralizabilityEngine, SharedLearningMemoryService
+
+shared_mem = SharedLearningMemoryService(
+    GeneralizabilityEngine(ontology),
+    composite_bridge=RemoteCompositeMemoryService("http://localhost:8080"),
+)
+engine = EnterpriseNL2SQLAgentEngine(
+    registry=registry, ontology=ontology, memory_service=shared_mem
+)</pre>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>4. FastAPI Microservice &amp; CLI Reference</h2>
+        <div class="code-box">
+          <button class="copy-btn" onclick="copyCode(this)">Copy</button>
+          <pre># Run self-contained CLI demo or launch FastAPI server on port 8090
+adk-nl2sql demo
+adk-nl2sql serve --host 127.0.0.1 --port 8090</pre>
+        </div>
+        <div class="table-wrap" style="margin-top:12px;">
+          <table>
+            <thead>
+              <tr>
+                <th>Endpoint</th>
+                <th>Method</th>
+                <th>Purpose</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code class="inline">/health</code></td>
+                <td><span class="pill pill-green">GET</span></td>
+                <td>Returns indexed asset count, join edges, canonical metrics, <code class="inline">schema_version_hash</code>, and active learnings.</td>
+              </tr>
+              <tr>
+                <td><code class="inline">/v1/ask</code></td>
+                <td><span class="pill pill-blue">POST</span></td>
+                <td>Executes an OBO-scoped NL2SQL turn via ADK 2.15 <code class="inline">Workflow</code>, returning <code class="inline">NL2SQLResponse</code> (SQL, rows, path, provenance, shared learnings).</td>
+              </tr>
+              <tr>
+                <td><code class="inline">/v1/teach</code></td>
+                <td><span class="pill pill-blue">POST</span></td>
+                <td>Ingests explicit SQL edits or domain feedback through <code class="inline">GeneralizabilityEngine</code> with automatic PII isolation &amp; consensus tracking.</td>
+              </tr>
+              <tr>
+                <td><code class="inline">/v1/ontology/summary</code></td>
+                <td><span class="pill pill-green">GET</span></td>
+                <td>Inspects live <code class="inline">PhysicalAssetNode</code>s, <code class="inline">JoinEdge</code> cardinalities/certifications, and <code class="inline">CanonicalMetric</code> definitions.</td>
+              </tr>
+              <tr>
+                <td><code class="inline">/v1/ontology/osi</code></td>
+                <td><span class="pill pill-green">GET</span></td>
+                <td>Exports the ontology in Open Semantic Interchange (<code class="inline">OsiSemanticInterchangeAdapter</code>) JSON structure.</td>
+              </tr>
+              <tr>
+                <td><code class="inline">/v1/memory/shared</code></td>
+                <td><span class="pill pill-green">GET</span></td>
+                <td>Lists active non-private (<code class="inline">TENANT_SHARED</code> &amp; <code class="inline">PORTABLE_PLAYBOOK</code>) artifacts visible to a tenant.</td>
+              </tr>
+              <tr>
+                <td><code class="inline">/v1/flywheel/datasets</code></td>
+                <td><span class="pill pill-green">GET</span></td>
+                <td>Reports harvested zero-label DPO SQL preference pairs and Contrastive Retriever hard-negative pair counts.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <script>
+    const stageDetails = [
+      {
+        title: "Node 1: tier0_and_context_grounder (@node)",
+        badge: "ADK FunctionNode • ~2.5 ms • 0 LLM Calls",
+        desc: "Entry point of `enterprise_nl2sql_workflow`. Executes sub-3ms Personalized PageRank + Steiner join-tree ontology pruning and checks the O(1) Tier-0 Verified Skeleton Template Cache.",
+        bullets: [
+          "Enforces `principal.can_access_asset(fqn)` before any metadata touches session state.",
+          "Tier-0 Hit (`route='tier0_hit'`): Binds typed date/entity slots into a verified canonical SQL template, transpiles to target dialect, runs `DeterministicSqlAstLinter`, executes OBO Arrow query, and finishes in ~22 ms with ZERO LLM calls.",
+          "Tier-0 Miss (`route='synthesize'`): Populates `subgraph_prompt`, `dialect_prompt`, and scope-filtered `PRIVATE_USER` + `TENANT_SHARED` + `PORTABLE_PLAYBOOK` rules."
+        ]
+      },
+      {
+        title: "Node 2: sql_generator (LlmAgent)",
+        badge: "ADK LlmAgent • 1 Pass Common Case",
+        desc: "Dialect-aware SQL synthesis agent equipped with two tools: `execute_verified_sql(sql)` and `abstain_unanswerable(missing_concepts, reason)`.",
+        bullets: [
+          "`before_model_callback` dynamically injects the target provider's `dialect_idioms_prompt` (Databricks Spark SQL, Snowflake, Postgres, or DuckDB), pruned Ontology Subgraph, external evidence, and prior turn `verified_canonical_ast`.",
+          "Zero-overhead semantic abstention: valid synonyms (e.g. 'churn' -> `cancelled_at`) pass with 0 pre-gate penalty, while truly out-of-domain queries call `abstain_unanswerable` in one pass with 0 wasted warehouse calls."
+        ]
+      },
+      {
+        title: "Hook 3: ast_grain_and_cost_guardrail (before_tool_callback)",
+        badge: "Deterministic Policy Gate • <1 ms",
+        desc: "Non-bypassable guardrail intercepting `execute_verified_sql` BEFORE any query hits cloud warehouse compute.",
+        bullets: [
+          "Parses SQL in target dialect via `sqlglot`; blocks multi-statement or DDL/DML writes.",
+          "Catches `JOIN_FANOUT_TRAP` mathematically whenever `SUM()` / `AVG()` is computed across an unaggregated `1:N` or `M:N` join edge, instructing CTE pre-aggregation.",
+          "Verifies mandatory table filters (e.g. `is_deleted = FALSE`) and invokes `adapter.dry_run_and_estimate_cost()` (`EXPLAIN COST` / Snowflake micro-partition pruning)."
+        ]
+      },
+      {
+        title: "Node 4: semantic_execution_critic (@node)",
+        badge: "ADK FunctionNode • <2 ms • Conditional Loop",
+        desc: "Post-execution statistical & semantic invariant verifier controlling conditional graph edges (`repair` vs `verified`).",
+        bullets: [
+          "If `0` rows or `100% NULL` aggregates are returned on a string filter (e.g. `region_code = 'DACH'`), probes Ontology `ColumnValueSketch`es to emit `RETRY_VALUE_HINT: dim_customers.region_code = 'EU_DACH'` and routes `repair -> sql_generator`.",
+          "When syntactic, cost, grain, and semantic checks pass, records `verified_canonical_ast` for multi-turn follow-ups and routes `verified -> learning_publisher`."
+        ]
+      },
+      {
+        title: "Node 5: learning_publisher (@node)",
+        badge: "ADK FunctionNode • Automatic Safe Sharing",
+        desc: "Extracts structural AST diffs and promotes generalizable knowledge into `SharedLearningMemoryService` and `SleepTimeFlywheel`.",
+        bullets: [
+          "Runs `GeneralizabilityEngine.classify_and_extract_learnings()` using `sqlglot.diff` + PII/personal-slice scrubbing.",
+          "Immediately shares verified `1:N` CTE grain rules, sketch value aliases, slot-parameterized `VERIFIED_TEMPLATE`s (`TENANT_SHARED`), and schema-free `PORTABLE_PLAYBOOK`s (`global:portable_playbooks`).",
+          "Harvests zero-label DPO SQL preference pairs and Contrastive Retriever hard negatives whenever self-repair occurred."
+        ]
+      }
+    ];
+
+    const lintSims = [
+      {
+        sql: "SELECT c.region_code, SUM(f.net_amount), SUM(p.discount_amt)\nFROM fact_orders f\nJOIN dim_customers c ON f.customer_id = c.customer_id\nJOIN order_promotions p ON f.order_id = p.order_id\nWHERE f.is_deleted = FALSE GROUP BY c.region_code;",
+        verdict: "BLOCKED_BY_AST_GUARDRAIL — [JOIN_FANOUT_TRAP]",
+        color: "pill-rose",
+        detail: "Ontology knows `fact_orders <-> order_promotions` is `1:N` on `order_id`. Joining directly multiplies `SUM(f.net_amount)`! Repair hint injected: Pre-aggregate `order_promotions` by `order_id` inside a `WITH` CTE before joining."
+      },
+      {
+        sql: "WITH promo_agg AS (\n  SELECT order_id, SUM(discount_amt) AS total_discount\n  FROM order_promotions GROUP BY order_id\n)\nSELECT c.region_code, SUM(f.net_amount) AS net_revenue, COALESCE(SUM(p.total_discount), 0)\nFROM fact_orders f\nJOIN dim_customers c ON f.customer_id = c.customer_id\nLEFT JOIN promo_agg p ON f.order_id = p.order_id\nWHERE f.is_deleted = FALSE GROUP BY c.region_code;",
+        verdict: "PASSED ALL AST, GRAIN & COST GATES",
+        color: "pill-green",
+        detail: "`promo_agg` is recognized in `cte_grouped_tables` (`GROUP BY order_id`), eliminating `1:N` duplication. Mandatory filter `is_deleted = FALSE` is present. Proceeds to OBO Arrow execution."
+      },
+      {
+        sql: "SELECT SUM(net_amount) AS net_revenue\nFROM fact_orders\nWHERE order_date >= '2026-01-01';",
+        verdict: "BLOCKED_BY_AST_GUARDRAIL — [MISSING_MANDATORY_FILTER]",
+        color: "pill-amber",
+        detail: "`AutoOntologyInducer` mined mandatory soft-delete filter `is_deleted = FALSE` from certified `QUERY_HISTORY`. Linter blocks unfiltered scan so voided/deleted rows (`99,999.0`) never corrupt executive totals."
+      },
+      {
+        sql: "SELECT salary_usd FROM hr_confidential.comp_bands;",
+        verdict: "BLOCKED_BY_AST_GUARDRAIL — [RBAC_ACCESS_DENIED]",
+        color: "pill-rose",
+        detail: "Caller `AuthPrincipal.allowed_catalogs = ('main', 'finance_prod')` denies `hr_confidential`. Blocked in <0.5 ms in `before_tool_callback` AND excluded from Ontology PPR retrieval."
+      },
+      {
+        sql: "-- User Question: 'What were our TikTok influencer ad impressions in Tokyo?'\n-- Tool Called: abstain_unanswerable(missing_concepts=['tiktok', 'influencer', 'impressions'], ...)",
+        verdict: "UNANSWERABLE_ABSTAINED (0 Warehouse Queries)",
+        color: "pill-violet",
+        detail: "`sql_generator` detects zero semantic mapping in the Finance/Orders ontology and invokes `abstain_unanswerable` on Pass 1, returning a clean abstention without hallucinating SQL."
+      }
+    ];
+
+    function selectStage(idx, el) {
+      document.querySelectorAll('.stage-node').forEach(n => n.classList.remove('selected'));
+      if (el) el.classList.add('selected');
+      const d = stageDetails[idx];
+      const bulletsHtml = d.bullets.map(b => `<li>${b}</li>`).join('');
+      document.getElementById('stageDetailCard').innerHTML = `
+        <span class="pill pill-blue" style="margin-bottom:10px;">${d.badge}</span>
+        <h2>${d.title}</h2>
+        <p class="muted">${d.desc}</p>
+        <ul class="tight">${bulletsHtml}</ul>
+      `;
+    }
+
+    function runLintSim(idx, el) {
+      document.querySelectorAll('.sim-btn').forEach(b => b.classList.remove('active'));
+      if (el) el.classList.add('active');
+      const s = lintSims[idx];
+      document.getElementById('lintSimOutput').innerHTML = `
+        <div class="code-box"><pre>${s.sql}</pre></div>
+        <div class="callout">
+          <span class="pill ${s.color}" style="margin-bottom:6px;">${s.verdict}</span>
+          <div style="margin-top:4px;">${s.detail}</div>
+        </div>
+      `;
+    }
+
+    function openTab(evt, tabId) {
+      document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
+      document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+      document.getElementById(tabId).classList.add('active');
+      evt.currentTarget.classList.add('active');
+    }
+
+    function toggleTheme() {
+      const html = document.documentElement;
+      const next = html.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+      html.setAttribute('data-theme', next);
+      document.getElementById('themeToggle').textContent =
+        next === 'dark' ? 'Switch to Light Theme' : 'Switch to Dark Theme';
+    }
+
+    function copyCode(btn) {
+      const text = btn.parentElement.querySelector('pre').innerText;
+      navigator.clipboard.writeText(text).then(() => {
+        const prev = btn.textContent;
+        btn.textContent = 'Copied!';
+        setTimeout(() => { btn.textContent = prev; }, 1400);
+      });
+    }
+
+    selectStage(0, document.querySelector('.stage-node'));
+    runLintSim(0, document.querySelector('.sim-btn'));
+  </script>
+</body>
+</html>
