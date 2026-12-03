@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 import time
-from typing import Any
+from typing import Any, Literal
 
 import sqlglot
 import sqlglot.expressions as exp
@@ -39,6 +39,9 @@ from ..security import get_current_principal, principal_context
 from .model_router import resolve_adk_model
 
 MAX_EXPLORE_CALLS = 6
+
+
+_CATALOG_QUERY = re.compile(r"\b(information_schema|sqlite_master|sqlite_schema|pg_catalog|duckdb_\w+)\b", re.I)
 
 
 def json_safe_rows(tbl) -> list[dict[str, Any]]:
@@ -95,7 +98,14 @@ class EnterpriseNL2SQLAgentEngine:
         max_loop_iterations: int = 3,
         max_subgraph_tables: int = 6,
         session_service: BaseSessionService | None = None,
+        answer_columns: Literal["strict", "inclusive"] = "strict",
+        allow_abstain: bool = True,
     ) -> None:
+        """`answer_columns`: "strict" returns only the asked-for values; "inclusive" also keeps the
+        identifying labels and the metric values used to rank or filter. `allow_abstain=False`
+        removes the abstain tool, for workloads where every question is known to be answerable."""
+        self.answer_columns = answer_columns
+        self.allow_abstain = allow_abstain
         self.registry = registry
         self.ontology = ontology
         self.generalizability = GeneralizabilityEngine(ontology)
@@ -237,6 +247,11 @@ class EnterpriseNL2SQLAgentEngine:
 
         async def execute_verified_sql(sql: str, tool_context: ToolContext) -> dict[str, Any]:
             """Executes read-only analytical SQL across single or federated enterprise data providers."""
+            if _CATALOG_QUERY.search(sql):
+                # A catalog lookup is never the answer; keep it from becoming the final result.
+                return {"status": "REJECTED", "sql": sql,
+                        "error": "This reads the system catalog. Use explore_data for schema lookups, then "
+                                 "call execute_verified_sql with the query that answers the question."}
             principal = get_current_principal()
             dialect = str(tool_context.state.get("target_dialect") or "databricks")
             try:
@@ -307,6 +322,17 @@ class EnterpriseNL2SQLAgentEngine:
             tool_context.actions.skip_summarization = True
             return abstain_payload
 
+        projection_rule = (
+            "2. PROJECTION: Select only the column(s) or value(s) the question asks for, in the order asked. Do not add unrequested label, ID or count columns; put ranking expressions in ORDER BY rather than SELECT.\n"
+            if engine.answer_columns == "strict" else
+            "2. PROJECTION: Return exactly the rows the question asks for (a single 'which/what is the highest/lowest' answer is ONE row, 'top N' is N rows, an overall aggregate is one row; never add context rows or a default LIMIT 10). In those rows, include every value asked for plus the identifying name/ID and the computed metric(s) used to rank, filter or compare (e.g. 'top teams by wins' includes the win counts). Extra columns are fine; extra rows are wrong.\n"
+        )
+        abstain_rule = (
+            "5. If the question asks for entities or metrics completely absent from the ontology (not even via semantic synonym), call `abstain_unanswerable(missing_concepts=[...], reason=...)` instead of guessing.\n"
+            if engine.allow_abstain else
+            "5. Every question is answerable from this database: always produce your best SQL, exploring more tables if needed.\n"
+        )
+
         def inject_ontology_dialect_and_memory(
             callback_context: Context, llm_request: LlmRequest
         ) -> LlmResponse | None:
@@ -316,11 +342,11 @@ class EnterpriseNL2SQLAgentEngine:
                 (
                     "SQL Generation Contract:\n"
                     "1. If you are unsure of stored values, formats or how tables relate, check with `explore_data(sql=...)` first (small read-only lookups; results come back to you). Then call `execute_verified_sql(sql=...)` ONCE with the single read-only SELECT/WITH query that fully answers the question: whatever it returns is the final answer.\n"
-                    "2. PROJECTION: Select only the column(s) or value(s) the question asks for, in the order asked. Do not add unrequested label, ID or count columns; put ranking expressions in ORDER BY rather than SELECT.\n"
-                    "3. LITERALS & TYPES: Copy string literals exactly as they appear in the column `{samples: ...}` (case, spacing, codes). Use `CAST(x AS DOUBLE) / NULLIF(y, 0)` for rates, ratios and percentages.\n"
+                    + projection_rule
+                    + "3. LITERALS & TYPES: Copy string literals exactly as they appear in the column `{samples: ...}` (case, spacing, codes). Use `CAST(x AS DOUBLE) / NULLIF(y, 0)` for rates, ratios and percentages.\n"
                     "4. GRAIN SAFETY: When summing or averaging columns on a parent `1` table while joining a `1:N` child table, ALWAYS pre-aggregate the child table by its join key in a `WITH` CTE first.\n"
-                    "5. If the question asks for entities or metrics completely absent from the ontology (not even via semantic synonym), call `abstain_unanswerable(missing_concepts=[...], reason=...)` instead of guessing.\n"
-                    "6. Once `execute_verified_sql` returns `status: 'OK'` and answers the question, reply with a concise 1-sentence summary."
+                    + abstain_rule
+                    + "6. Once `execute_verified_sql` returns `status: 'OK'` and answers the question, reply with a concise 1-sentence summary."
                 ),
                 str(st.get("dialect_prompt") or ""),
                 str(st.get("subgraph_prompt") or ""),
@@ -398,7 +424,7 @@ class EnterpriseNL2SQLAgentEngine:
             name="sql_generator",
             model=self._model,
             instruction="Synthesize verified enterprise SQL via `execute_verified_sql`, or call `abstain_unanswerable` if out-of-domain.",
-            tools=[explore_data, execute_verified_sql, abstain_unanswerable],
+            tools=[explore_data, execute_verified_sql] + ([abstain_unanswerable] if engine.allow_abstain else []),
             before_model_callback=inject_ontology_dialect_and_memory,
             before_tool_callback=ast_grain_and_cost_guardrail,
             disallow_transfer_to_parent=True,

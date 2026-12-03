@@ -65,3 +65,11 @@ def test_rows_with_decimal_and_time_are_json_safe() -> None:
                     "day": [datetime.date(2024, 1, 2)]})
     rows = json_safe_rows(tbl)
     assert json.loads(json.dumps(rows)) == [{"d": 1.25, "t": "10:30:00", "day": "2024-01-02"}]
+
+
+def test_catalog_queries_are_never_final_answers() -> None:
+    from adk_nl2sql.agents.runtime import _CATALOG_QUERY
+
+    assert _CATALOG_QUERY.search("SELECT table_name FROM information_schema.tables")
+    assert _CATALOG_QUERY.search("select name from sqlite_master")
+    assert not _CATALOG_QUERY.search("SELECT schema_name, COUNT(*) FROM sales GROUP BY 1")

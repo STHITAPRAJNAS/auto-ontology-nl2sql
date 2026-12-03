@@ -76,7 +76,7 @@ def sqlite_run(db: Path, sql: str, timeout_s: float = 120.0) -> tuple[list[str],
         conn.close()
 
 
-async def run_agent(tasks, model, out_dir: Path, timeout_s: float) -> dict[str, str | None]:
+async def run_agent(tasks, model, out_dir: Path, timeout_s: float, engine_opts: dict) -> dict[str, str | None]:
     from adk_nl2sql import AuthPrincipal, AutoOntologyInducer, DuckDBAdapter, ProviderRegistry
     from adk_nl2sql.agents import EnterpriseNL2SQLAgentEngine
 
@@ -91,7 +91,8 @@ async def run_agent(tasks, model, out_dir: Path, timeout_s: float) -> dict[str, 
         for t in [t for t in tasks if t["db"] == db]:
             iid = t["instance_id"]
             # Fresh engine per task: no learning across test questions (static protocol).
-            engine = EnterpriseNL2SQLAgentEngine(registry=reg, ontology=onto, model=model, max_subgraph_tables=8)
+            engine = EnterpriseNL2SQLAgentEngine(registry=reg, ontology=onto, model=model, max_subgraph_tables=8,
+                                                 **engine_opts)
             try:
                 resp = await asyncio.wait_for(
                     engine.ask(t["question"], principal=principal, session_id=iid,
@@ -101,6 +102,7 @@ async def run_agent(tasks, model, out_dir: Path, timeout_s: float) -> dict[str, 
                 if not resp.sql:
                     errors[iid] = f"no SQL ({resp.execution_path})"
                     continue
+                (out_dir / f"{iid}.sql").write_text(resp.sql, encoding="utf-8")
                 tbl = await duck.execute_arrow(resp.sql, principal=principal, row_limit=None)
                 write_csv(out_dir / f"{iid}.csv", list(tbl.column_names), tbl.to_pylist())
                 errors[iid] = None
@@ -156,6 +158,8 @@ def main() -> None:
     ap.add_argument("--limit", type=int)
     ap.add_argument("--timeout", type=float, default=300.0)
     ap.add_argument("--concurrency", type=int, default=4)
+    ap.add_argument("--answer-columns", choices=["strict", "inclusive"], default="strict")
+    ap.add_argument("--no-abstain", action="store_true", help="every task is answerable")
     ap.add_argument("--out", default=str(Path(__file__).resolve().parent / "results" / "spider2_lite"))
     args = ap.parse_args()
 
@@ -167,7 +171,8 @@ def main() -> None:
     pred_dir.mkdir(parents=True, exist_ok=True)
     tasks = load_tasks(args.limit)
     if args.system == "agent":
-        errors = asyncio.run(run_agent(tasks, model, pred_dir, args.timeout))
+        opts = {"answer_columns": args.answer_columns, "allow_abstain": not args.no_abstain}
+        errors = asyncio.run(run_agent(tasks, model, pred_dir, args.timeout, opts))
     else:
         errors = asyncio.run(run_baseline(tasks, model, pred_dir, args.concurrency))
 

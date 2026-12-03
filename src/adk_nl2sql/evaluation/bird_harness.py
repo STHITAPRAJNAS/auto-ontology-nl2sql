@@ -222,7 +222,9 @@ class BirdBenchmarkHarness:
         max_loop_iterations: int = 3,
         item_timeout_s: float = 180.0,
         progress_jsonl: str | Path | None = None,
+        engine_opts: dict[str, Any] | None = None,
     ) -> None:
+        self._engine_opts = dict(engine_opts or {})
         self._item_timeout_s = item_timeout_s
         self._progress_jsonl = str(progress_jsonl) if progress_jsonl else None
         self._db_paths = {k: str(v) for k, v in db_sqlite_paths.items()}
@@ -257,6 +259,7 @@ class BirdBenchmarkHarness:
                     ontology=onto,
                     model=self._model,
                     max_loop_iterations=self._max_loop_iterations,
+                    **self._engine_opts,
                     max_subgraph_tables=self._max_subgraph_tables,
                 )
 
@@ -273,6 +276,7 @@ class BirdBenchmarkHarness:
                     ontology=onto,
                     model=self._model,
                     max_loop_iterations=self._max_loop_iterations,
+                    **self._engine_opts,
                     max_subgraph_tables=self._max_subgraph_tables,
                 )
                 disable_cache = True

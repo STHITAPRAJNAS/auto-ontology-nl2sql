@@ -54,6 +54,7 @@ async def run_cli_benchmark(args: argparse.Namespace) -> dict:
         max_subgraph_tables=args.max_tables,
         max_loop_iterations=args.max_iterations,
         progress_jsonl=args.progress_jsonl,
+        engine_opts={"answer_columns": args.answer_columns, "allow_abstain": not args.no_abstain},
     )
 
     output: dict = {"suite": suite_name, "selected_model": selected_model, "protocols": {}}
@@ -105,6 +106,8 @@ def main() -> None:
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--max-tables", type=int, default=8)
     parser.add_argument("--max-iterations", type=int, default=3)
+    parser.add_argument("--answer-columns", choices=["strict", "inclusive"], default="strict")
+    parser.add_argument("--no-abstain", action="store_true", help="every question is answerable")
     parser.add_argument("--verbose-items", action="store_true")
     parser.add_argument("--out-json", default=None)
     parser.add_argument("--progress-jsonl", default=None, help="Append each scored item here as it finishes.")
