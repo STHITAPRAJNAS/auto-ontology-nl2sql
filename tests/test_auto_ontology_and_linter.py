@@ -97,7 +97,7 @@ async def test_auto_ontology_induction_80_table_pruning_and_fanout_linter() -> N
     t0 = time.perf_counter()
     sub = ontology.retrieve_subgraph(
         "What was net revenue and discount in EMEA with promotions?",
-        principal=AuthPrincipal(user_id="analyst_1"),
+        principal=AuthPrincipal(user_id="analyst_1", allowed_catalogs=("*",)),
         max_tables=6,
     )
     prune_ms = (time.perf_counter() - t0) * 1000.0
@@ -110,7 +110,7 @@ async def test_auto_ontology_induction_80_table_pruning_and_fanout_linter() -> N
 
     # Verify DeterministicSqlAstLinter catches:
     linter = DeterministicSqlAstLinter(ontology)
-    principal = AuthPrincipal(user_id="analyst_1")
+    principal = AuthPrincipal(user_id="analyst_1", allowed_catalogs=("*",))
 
     # 1. Naive 1:N join multiplying fact_orders.net_amount!
     bad_fanout_sql = (

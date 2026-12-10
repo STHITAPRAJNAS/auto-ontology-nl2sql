@@ -165,7 +165,7 @@ async def test_harvest_and_induce_real_fk_edges(loaded_warehouse) -> None:
     # The induced ontology drives the fan-out guard on real-warehouse SQL.
     issues = DeterministicSqlAstLinter(onto).lint(
         "SELECT SUM(s.capacity) FROM stadium s JOIN concert c ON s.stadium_id = c.stadium_id",
-        principal=AuthPrincipal(user_id="analyst"),
+        principal=AuthPrincipal(user_id="analyst", allowed_catalogs=("*",)),
         dialect="postgres",
     )
     assert any(i.code == "JOIN_FANOUT_TRAP" for i in issues)
@@ -197,13 +197,13 @@ async def test_spider_gold_queries_match_sqlite(loaded_warehouse) -> None:
             assert q in gold, f"not a Spider gold query: {q}"
             expected = src.execute(q).fetchall()
             pg_sql = sqlglot.transpile(q, read="sqlite", write="postgres")[0]
-            tbl = await pg.execute_arrow(pg_sql, AuthPrincipal(user_id="analyst"), row_limit=None)
+            tbl = await pg.execute_arrow(pg_sql, AuthPrincipal(user_id="analyst", allowed_catalogs=("*",)), row_limit=None)
             got = [tuple(r.values()) for r in tbl.to_pylist()]
             assert _norm(got) == _norm(expected), q
     finally:
         src.close()
 
-    cut = await pg.execute_arrow("SELECT name FROM singer", AuthPrincipal(user_id="a"), row_limit=2)
+    cut = await pg.execute_arrow("SELECT name FROM singer", AuthPrincipal(user_id="a", allowed_catalogs=("*",)), row_limit=2)
     assert cut.num_rows == 2 and is_truncated(cut)
 
 
@@ -226,16 +226,16 @@ async def test_row_level_security_scopes_reader_by_principal(loaded_warehouse) -
         assert 0 < len(allowed) < total
 
         pg = _reader_adapter()
-        french = AuthPrincipal(user_id="fr_analyst", row_filter_attributes={"country": "France"})
+        french = AuthPrincipal(user_id="fr_analyst", row_filter_attributes={"country": "France"}, allowed_catalogs=("*",))
         rows = (await pg.execute_arrow("SELECT name, country FROM singer", french)).to_pylist()
         assert sorted(r["name"] for r in rows) == allowed
         assert {r["country"] for r in rows} == {"France"}
 
         # No attribute -> setting unset -> policy matches nothing (fails closed).
-        none = await pg.execute_arrow("SELECT name FROM singer", AuthPrincipal(user_id="x"))
+        none = await pg.execute_arrow("SELECT name FROM singer", AuthPrincipal(user_id="x", allowed_catalogs=("*",)))
         assert none.num_rows == 0
         # Settings are transaction-local: a later call for another principal sees its own rows.
-        nl = AuthPrincipal(user_id="nl", row_filter_attributes={"country": "Netherlands"})
+        nl = AuthPrincipal(user_id="nl", row_filter_attributes={"country": "Netherlands"}, allowed_catalogs=("*",))
         nl_rows = (await pg.execute_arrow("SELECT country FROM singer", nl)).to_pylist()
         assert nl_rows and {r["country"] for r in nl_rows} == {"Netherlands"}
     finally:

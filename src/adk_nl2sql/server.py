@@ -64,6 +64,50 @@ class SynonymRequest(BaseModel):
     value: str
 
 
+class TermRequest(BaseModel):
+    term_id: str
+    name: str
+    description: str = ""
+    synonyms: list[str] = []
+    tables: list[str] = []
+    columns: list[str] = []
+    status: str = "verified"
+
+
+class MetricRequest(BaseModel):
+    metric_id: str
+    display_name: str
+    sql_expr: str
+    tables: list[str]
+    description: str = ""
+    synonyms: list[str] = []
+    required_filters: list[str] = []
+    status: str = "certified"
+
+
+class StatusRequest(BaseModel):
+    status: str
+
+
+class BenchmarkRequest(BaseModel):
+    question: str
+    expected_sql: str
+
+
+class ImportRequest(BaseModel):
+    format: str  # wren_mdl | metricflow | cortex_yaml | genie_space | lookml
+    content: str
+    status: str = "verified"
+
+
+class ApproveCandidateRequest(BaseModel):
+    question: str
+
+
+class InstructionsRequest(BaseModel):
+    instructions: list[str]
+
+
 def load_api_keys(path: str | None = None) -> dict[str, AuthPrincipal]:
     path = path or os.environ.get("NL2SQL_API_KEYS_FILE")
     if not path:
@@ -73,7 +117,7 @@ def load_api_keys(path: str | None = None) -> dict[str, AuthPrincipal]:
         key: AuthPrincipal(
             user_id=v["user_id"], tenant_id=v.get("tenant_id", "default_enterprise"),
             roles=tuple(v.get("roles", ["analyst"])),
-            allowed_catalogs=tuple(v.get("allowed_catalogs", ["*"])),
+            allowed_catalogs=tuple(v.get("allowed_catalogs", [])),  # none listed: no table
             row_filter_attributes=v.get("row_filter_attributes", {}),
         )
         for key, v in raw.items()
@@ -136,10 +180,10 @@ def create_app(
 
     @app.get("/v1/ontology/osi")
     async def export_osi(p: AuthPrincipal = Depends(caller)) -> dict[str, Any]:
-        # Full-catalog dump (all assets, filters, metrics): stewards only.
+        # Catalog dump (assets, filters, metrics): stewards only, limited to their granted tables.
         if STEWARD_ROLE not in p.roles:
             raise HTTPException(status_code=403, detail=f"'{STEWARD_ROLE}' role required")
-        return osi.export_dict()
+        return osi.export_dict(p)
 
     # ---- stewardship (data_steward role enforced in operations)
     @app.post("/v1/joins/status")
@@ -153,6 +197,62 @@ def create_app(
     @app.post("/v1/ontology/refresh")
     async def refresh(p: AuthPrincipal = Depends(caller)) -> dict[str, Any]:
         return await ops.refresh_ontology(p)
+
+    # ---- glossary, metrics, instructions (writes need data_steward)
+    @app.get("/v1/glossary")
+    async def glossary(p: AuthPrincipal = Depends(caller)) -> dict[str, Any]:
+        return ops.list_glossary(p)
+
+    @app.post("/v1/glossary/terms")
+    async def upsert_term(req: TermRequest, p: AuthPrincipal = Depends(caller)) -> dict[str, Any]:
+        return await ops.upsert_term(p, **req.model_dump())
+
+    @app.post("/v1/glossary/metrics")
+    async def upsert_metric(req: MetricRequest, p: AuthPrincipal = Depends(caller)) -> dict[str, Any]:
+        return await ops.upsert_metric(p, **req.model_dump())
+
+    @app.post("/v1/glossary/{term_id}/status")
+    async def certify(term_id: str, req: StatusRequest, p: AuthPrincipal = Depends(caller)) -> dict[str, Any]:
+        return await ops.certify_term(p, term_id, req.status)
+
+    @app.post("/v1/ontology/import")
+    async def import_semantic(req: ImportRequest, p: AuthPrincipal = Depends(caller)) -> dict[str, Any]:
+        return await ops.import_semantic_layer(p, req.format, req.content, req.status)
+
+    @app.get("/v1/instructions")
+    async def get_instructions(p: AuthPrincipal = Depends(caller)) -> list[str]:
+        return ops.get_instructions(p)
+
+    @app.put("/v1/instructions")
+    async def set_instructions(req: InstructionsRequest, p: AuthPrincipal = Depends(caller)) -> list[str]:
+        return await ops.set_instructions(p, req.instructions)
+
+    # ---- benchmarks (adding/removing needs data_steward; anyone in the tenant can run them)
+    @app.get("/v1/benchmarks")
+    async def list_benchmarks(p: AuthPrincipal = Depends(caller)) -> list[dict[str, Any]]:
+        return ops.list_benchmarks(p)
+
+    @app.post("/v1/benchmarks")
+    async def add_benchmark(req: BenchmarkRequest, p: AuthPrincipal = Depends(caller)) -> dict[str, Any]:
+        return await ops.add_benchmark(p, req.question, req.expected_sql)
+
+    @app.delete("/v1/benchmarks/{benchmark_id}")
+    async def delete_benchmark(benchmark_id: str, p: AuthPrincipal = Depends(caller)) -> dict[str, Any]:
+        return await ops.delete_benchmark(p, benchmark_id)
+
+    @app.get("/v1/benchmarks/candidates")
+    async def benchmark_candidates(p: AuthPrincipal = Depends(caller)) -> list[dict[str, Any]]:
+        return await ops.list_benchmark_candidates(p)
+
+    @app.post("/v1/benchmarks/candidates/{candidate_id}/approve")
+    async def approve_candidate(
+        candidate_id: str, req: ApproveCandidateRequest, p: AuthPrincipal = Depends(caller)
+    ) -> dict[str, Any]:
+        return await ops.approve_benchmark_candidate(p, candidate_id, req.question)
+
+    @app.post("/v1/benchmarks/run")
+    async def run_benchmarks(p: AuthPrincipal = Depends(caller)) -> dict[str, Any]:
+        return await ops.run_benchmarks(p)
 
     # ---- learning
     @app.post("/v1/teach")

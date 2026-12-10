@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import time
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import sqlglot
 import sqlglot.expressions as exp
@@ -24,6 +25,7 @@ from google.genai import types
 from ..adapters.base import ProviderRegistry
 from ..adapters.duckdb_adapter import is_truncated
 from ..adapters.federated import FederatedQueryExecutor
+from ..identifiers import asset_key
 from ..learning.flywheel import SleepTimeFlywheel
 from ..learning.generalizability import GeneralizabilityEngine
 from ..learning.memory_service import SharedLearningMemoryService
@@ -31,17 +33,22 @@ from ..models import (
     AuthPrincipal,
     LearnedArtifact,
     NL2SQLResponse,
+    ShareScope,
     ValueAliasMatch,
 )
-from ..ontology.ast_linter import DeterministicSqlAstLinter
+from ..ontology.ast_linter import AccessRefusal, DeterministicSqlAstLinter, physical_tables
 from ..ontology.graph import EnterpriseOntologyGraph
 from ..security import get_current_principal, principal_context
 from .model_router import resolve_adk_model
 
 MAX_EXPLORE_CALLS = 6
+logger = logging.getLogger(__name__)
 
 
 _CATALOG_QUERY = re.compile(r"\b(information_schema|sqlite_master|sqlite_schema|pg_catalog|duckdb_\w+)\b", re.I)
+
+if TYPE_CHECKING:
+    from ..governance_store import GovernanceStore
 
 
 def json_safe_rows(tbl) -> list[dict[str, Any]]:
@@ -62,6 +69,22 @@ def json_safe_rows(tbl) -> list[dict[str, Any]]:
         return v
 
     return [{k: conv(v) for k, v in row.items()} for row in tbl.to_pylist()]
+
+
+_BOUNDARY_CODES = frozenset({"RBAC_ACCESS_DENIED", "FUNCTION_NOT_ALLOWED", "TYPE_NOT_ALLOWED",
+                             "WRITE_OPERATION_BLOCKED", "NOT_ENGINE_TEXT"})
+
+
+def boundary_refusal_message(exc: Exception) -> str:
+    """`[CODE] text` for an execution-boundary refusal: physical_tables' own code
+    (`FUNCTION_NOT_ALLOWED: ...`, `TYPE_NOT_ALLOWED: ...`, `RBAC_ACCESS_DENIED: ...`), else RBAC;
+    `[SQL_RENDER_ERROR]` for an error that is not a refusal."""
+    if not isinstance(exc, PermissionError):  # e.g. sqlglot cannot write the SQL for the engine
+        return f"[SQL_RENDER_ERROR] {exc}"
+    code, sep, rest = str(exc).partition(": ")
+    if sep and code in _BOUNDARY_CODES:
+        return f"[{code}] {rest}"
+    return f"[RBAC_ACCESS_DENIED] {exc}"
 
 
 class ContextGroundingAgent(BaseAgent):
@@ -108,12 +131,24 @@ class EnterpriseNL2SQLAgentEngine:
         self.allow_abstain = allow_abstain
         self.registry = registry
         self.ontology = ontology
+        ontology.provider_dialect = registry.dialect_of  # every table follows its provider's name rules
+        ontology.provider_defaults = registry.defaults_of
         self.generalizability = GeneralizabilityEngine(ontology)
         self.memory = memory_service or SharedLearningMemoryService(self.generalizability)
-        self.linter = DeterministicSqlAstLinter(ontology)
-        self.federated_executor = FederatedQueryExecutor(registry)
+        self.linter = DeterministicSqlAstLinter(ontology, provider_dialect=registry.dialect_of)
+        self.federated_executor = FederatedQueryExecutor(registry, ontology)
+        for adapter in registry.all_providers():  # the execution gates know each provider's tables
+            adapter.known_tables = ontology.provider_tables(adapter.provider_id)
+            if (back := adapter.local_backing) is not None:
+                back.known_tables = ontology.provider_tables(adapter.provider_id, back.capabilities.sqlglot_dialect)
         self.flywheel = SleepTimeFlywheel(ontology, self.memory, registry)
         self.app_name = app_name
+        # Steward-written standing instructions per tenant (Genie-style "instructions").
+        self.tenant_instructions: dict[str, list[str]] = {}
+        # Per-tenant benchmark questions with known-good SQL: tenant -> benchmark_id -> item.
+        self.tenant_benchmarks: dict[str, dict[str, dict[str, str]]] = {}
+        # Postgres write-through for the governance data above; None keeps it in memory only.
+        self.governance: GovernanceStore | None = None
         self.max_loop_iterations = max_loop_iterations
         self.max_subgraph_tables = max_subgraph_tables
         self._model = resolve_adk_model(model)
@@ -160,10 +195,15 @@ class EnterpriseNL2SQLAgentEngine:
                     issues = engine.linter.lint(
                         native_sql, principal=principal, dialect=target_dialect
                     )
-                    if any(i.severity == "error" for i in issues):
-                        await engine.memory.record_feedback(
-                            tmpl_art.artifact_id, principal, correct=False
-                        )
+                    errors = [i for i in issues if i.severity == "error"]
+                    if errors:
+                        # The caller's missing table access, or a function or type the deployment
+                        # does not allow, is not the template's fault: no vote.
+                        if not any(i.code in ("RBAC_ACCESS_DENIED", "FUNCTION_NOT_ALLOWED", "TYPE_NOT_ALLOWED")
+                                   for i in errors):
+                            await engine.memory.record_feedback(
+                                tmpl_art.artifact_id, principal, correct=False
+                            )
                     else:
                         arrow_tbl, used_pids = (
                             await engine.federated_executor.execute_federated_sql(
@@ -178,6 +218,8 @@ class EnterpriseNL2SQLAgentEngine:
                             "columns": list(arrow_tbl.column_names),
                             "rows": rows,
                             "template_id": tmpl_art.artifact_id,
+                            "trusted": tmpl_art.scope == ShareScope.TENANT_SHARED
+                            and tmpl_art.passed_regression_gate,
                             "subgraph_assets": [a.asset_fqn for a in subgraph.assets],
                         }
                         yield Event(
@@ -202,6 +244,7 @@ class EnterpriseNL2SQLAgentEngine:
                 question,
                 principal=principal,
                 subgraph_assets=[a.asset_fqn for a in subgraph.assets],
+                dialect=target_dialect,
             )
             learnings_block = ""
             if shared_learnings:
@@ -210,13 +253,18 @@ class EnterpriseNL2SQLAgentEngine:
                     lines.append(f"- [{art.scope.value}] {art.rule_instruction}")
                 learnings_block = "\n".join(lines)
 
-            ctx.state["subgraph_prompt"] = subgraph.format_prompt_context()
+            ctx.state["subgraph_prompt"] = subgraph.format_prompt_context(target_dialect)
             ctx.state["subgraph_assets"] = [a.asset_fqn for a in subgraph.assets]
             ctx.state["value_matches_json"] = [vm.model_dump() for vm in subgraph.value_matches]
             ctx.state["provider_ids"] = provider_ids
             ctx.state["target_dialect"] = target_dialect
             ctx.state["dialect_prompt"] = primary_adapter.capabilities.dialect_idioms_prompt
             ctx.state["shared_learnings_prompt"] = learnings_block
+            instr = engine.tenant_instructions.get(principal.tenant_id) or []
+            ctx.state["tenant_instructions_prompt"] = (
+                "### TENANT INSTRUCTIONS (set by data stewards; follow them)\n"
+                + "\n".join(f"- {t}" for t in instr)
+            ) if instr else ""
             ctx.state["applied_learning_ids"] = [a.artifact_id for a in shared_learnings]
             ctx.state["failed_sql_attempts"] = []
             ctx.state["critic_repair_feedback"] = ""
@@ -259,7 +307,8 @@ class EnterpriseNL2SQLAgentEngine:
                     sql, principal=principal, source_dialect=dialect
                 )
             except Exception as exc:
-                err_msg = f"[RUNTIME_SQL_ERROR] {exc}"
+                err_msg = (boundary_refusal_message(exc) if isinstance(exc, AccessRefusal)
+                           else f"[RUNTIME_SQL_ERROR] {exc}")
                 failed = list(tool_context.state.get("failed_sql_attempts") or [])
                 failed.append((sql, err_msg))
                 tool_context.state["failed_sql_attempts"] = failed
@@ -355,6 +404,8 @@ class EnterpriseNL2SQLAgentEngine:
                 dynamic_blocks.append(
                     f"### DOMAIN EVIDENCE & FORMULA NOTES:\n{st['external_evidence']}"
                 )
+            if st.get("tenant_instructions_prompt"):
+                dynamic_blocks.append(str(st["tenant_instructions_prompt"]))
             if st.get("shared_learnings_prompt"):
                 dynamic_blocks.append(str(st["shared_learnings_prompt"]))
             if st.get("verified_canonical_ast"):
@@ -399,24 +450,36 @@ class EnterpriseNL2SQLAgentEngine:
             if not is_final:
                 return None
 
-            # 2. Provider Cost & Partition Pruning Dry-Run Gate
-            prov_map = engine.federated_executor.detect_providers_in_sql(sql, read_dialect=dialect)
-            unique_pids = sorted(set(prov_map.values()))
-            if len(unique_pids) == 1:
-                adapter = engine.registry.get(unique_pids[0])
-                diag = await adapter.dry_run_and_estimate_cost(sql, principal=principal)
+            # 2. Provider Cost & Partition Pruning Dry-Run Gate, on the text execution runs:
+            # pinned by the executor's own step (never the unpinned text, even on an error).
+            def blocked(status: str, err_msg: str, exc: Exception | None = None) -> dict[str, Any]:
+                if exc is not None and not isinstance(exc, PermissionError):  # not a refusal: a bug shows in logs
+                    # Unparsable model SQL is a routine repair (INFO); anything else may be a code bug.
+                    routine = isinstance(exc, (sqlglot.errors.ParseError, sqlglot.errors.TokenError))
+                    logger.log(logging.INFO if routine else logging.WARNING,
+                               "guardrail blocked on %s: %s", type(exc).__name__, exc)
+                failed = list(tool_context.state.get("failed_sql_attempts") or [])
+                failed.append((sql, err_msg))
+                tool_context.state["failed_sql_attempts"] = failed
+                tool_context.state["last_tool_execution"] = {"status": status, "sql": sql, "error": err_msg}
+                return tool_context.state["last_tool_execution"]
+
+            try:
+                pinned, _, resolved = engine.federated_executor.prepare(sql, dialect)
+            except Exception as exc:  # e.g. a construct sqlglot cannot write for the dialect: repairable
+                return blocked("BLOCKED_BY_AST_GUARDRAIL", boundary_refusal_message(exc), exc)
+            prov_map = {name: a.provider_id for _, name, a in resolved}
+            if len(set(prov_map.values())) == 1:
+                adapter = resolved[0][2]
+                # The execution-boundary re-check runs first: a dry run binds the tables the
+                # engine would read, and its errors name their columns.
+                try:
+                    run_sql = engine.federated_executor.deny_unapproved_reads(pinned, adapter, prov_map, principal)
+                except Exception as exc:
+                    return blocked("BLOCKED_BY_AST_GUARDRAIL", boundary_refusal_message(exc), exc)
+                diag = await adapter.dry_run_and_estimate_cost(run_sql, principal=principal)
                 if not diag.valid:
-                    err_msg = f"[DRY_RUN_COST_OR_PLAN_ERROR] {diag.error_message}"
-                    failed = list(tool_context.state.get("failed_sql_attempts") or [])
-                    failed.append((sql, err_msg))
-                    tool_context.state["failed_sql_attempts"] = failed
-                    blocked_payload = {
-                        "status": "BLOCKED_BY_COST_GATE",
-                        "sql": sql,
-                        "error": err_msg,
-                    }
-                    tool_context.state["last_tool_execution"] = blocked_payload
-                    return blocked_payload
+                    return blocked("BLOCKED_BY_COST_GATE", f"[DRY_RUN_COST_OR_PLAN_ERROR] {diag.error_message}")
 
             return None
 
@@ -464,7 +527,7 @@ class EnterpriseNL2SQLAgentEngine:
                 len(rows) == 1 and rows[0] and all(v is None for v in rows[0].values())
             )
             if is_empty_or_null and iteration < engine.max_loop_iterations:
-                hint = engine.probe_zero_row_value_mismatch(sql_executed, dialect)
+                hint = engine.probe_zero_row_value_mismatch(sql_executed, dialect, get_current_principal())
                 if hint:
                     failed = list(ctx.state.get("failed_sql_attempts") or [])
                     failed.append((sql_executed, f"ZERO_ROWS: {hint}"))
@@ -506,6 +569,13 @@ class EnterpriseNL2SQLAgentEngine:
                 ValueAliasMatch(**vm) for vm in (ctx.state.get("value_matches_json") or [])
             ]
 
+            # Matched before ingest so a template promoted by this very answer cannot badge it.
+            match = engine.memory.find_trusted_template(
+                verified_sql, dialect, principal, question, val_matches,
+                current_schema_hash=engine.ontology.schema_version_hash(),
+            )
+            ctx.state["trusted_template_id"] = match.artifact_id if match else ""
+
             extracted = engine.generalizability.classify_and_extract_learnings(
                 question=question,
                 principal=principal,
@@ -516,6 +586,10 @@ class EnterpriseNL2SQLAgentEngine:
             )
             newly_shared = await engine.memory.ingest_artifacts(extracted, app_name=engine.app_name)
             ctx.state["newly_shared_artifact_ids"] = [a.artifact_id for a in newly_shared]
+            ctx.state["pending_artifact_ids"] = [
+                a.artifact_id for a in extracted if a.scope == ShareScope.TENANT_CANDIDATE
+                and a.artifact_id not in ctx.state["newly_shared_artifact_ids"]
+            ]
 
             if failed_attempts:
                 first_bad_sql, first_reason = failed_attempts[0]
@@ -567,6 +641,14 @@ class EnterpriseNL2SQLAgentEngine:
             ],
         )
 
+    async def close(self) -> None:
+        """Close the Postgres pools: learned memory and the governance store."""
+        try:
+            await self.memory.close()
+        finally:
+            if self.governance is not None:
+                await self.governance.close()
+
     # ------------------------------------------------------------------
     # Public High-Level API: `ask()` and `teach_feedback()`
     # ------------------------------------------------------------------
@@ -581,12 +663,15 @@ class EnterpriseNL2SQLAgentEngine:
         disable_tier0_cache: bool = False,
     ) -> NL2SQLResponse:
         t0 = time.perf_counter()
-        caller = principal or AuthPrincipal(user_id="analyst")
+        caller = principal or AuthPrincipal(user_id="analyst")  # no principal: no table granted
         sid = session_id or f"sess_{caller.tenant_id}_{caller.user_id}"
+        # Sessions live under tenant+user (as in the assistant), so a client-chosen session_id
+        # can only ever resume the caller's own session.
+        user_key = caller.key
 
         with principal_context(caller):
             existing = await self._session_service.get_session(
-                app_name=self.app_name, user_id=caller.user_id, session_id=sid
+                app_name=self.app_name, user_id=user_key, session_id=sid
             )
             # Combine evidence into retrieval query when present so Ontology PPR sees formula columns!
             retrieval_q = f"{question} {evidence}" if evidence else question
@@ -596,12 +681,15 @@ class EnterpriseNL2SQLAgentEngine:
                 "tier0_hit_result": None,
                 "abstained_reason": "",
                 "newly_shared_artifact_ids": [],
+                "pending_artifact_ids": [],
+                "applied_learning_ids": [],
+                "trusted_template_id": "",
                 "disable_tier0_cache": disable_tier0_cache,
             }
             if existing is None:
                 await self._session_service.create_session(
                     app_name=self.app_name,
-                    user_id=caller.user_id,
+                    user_id=user_key,
                     session_id=sid,
                     state=state_init,
                 )
@@ -616,7 +704,7 @@ class EnterpriseNL2SQLAgentEngine:
 
             final_text_parts: list[str] = []
             async for event in self._runner.run_async(
-                user_id=caller.user_id,
+                user_id=user_key,
                 session_id=sid,
                 new_message=types.Content(role="user", parts=[types.Part(text=question)]),
             ):
@@ -626,7 +714,7 @@ class EnterpriseNL2SQLAgentEngine:
                             final_text_parts.append(p.text)
 
             updated_session = await self._session_service.get_session(
-                app_name=self.app_name, user_id=caller.user_id, session_id=sid
+                app_name=self.app_name, user_id=user_key, session_id=sid
             )
             st = updated_session.state if updated_session else {}
             elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -660,6 +748,8 @@ class EnterpriseNL2SQLAgentEngine:
                     provenance_assets=hit.get("subgraph_assets", []),
                     applied_shared_learnings=[hit["template_id"]],
                     newly_shared_learnings=[],
+                    trusted=bool(hit.get("trusted")),
+                    trusted_source=f"verified_template:{hit['template_id']}" if hit.get("trusted") else "",
                     summary=final_text_parts[-1] if final_text_parts else "Served from Tier-0 cache.",
                 )
 
@@ -676,6 +766,7 @@ class EnterpriseNL2SQLAgentEngine:
                 exec_path = "tier2_self_repaired"
             else:
                 exec_path = "tier1_single_pass"
+            tid = str(st.get("trusted_template_id") or "")
 
             return NL2SQLResponse(
                 question=question,
@@ -690,6 +781,9 @@ class EnterpriseNL2SQLAgentEngine:
                 provenance_assets=list(st.get("subgraph_assets") or []),
                 applied_shared_learnings=list(st.get("applied_learning_ids") or []),
                 newly_shared_learnings=list(st.get("newly_shared_artifact_ids") or []),
+                pending_learnings=list(st.get("pending_artifact_ids") or []),
+                trusted=bool(tid),
+                trusted_source=f"verified_template:{tid}" if tid else "",
                 summary=final_text_parts[-1] if final_text_parts else "",
             )
 
@@ -704,11 +798,24 @@ class EnterpriseNL2SQLAgentEngine:
         verified_by_execution: bool = False,
         may_replace_shared: bool = False,
     ) -> list[LearnedArtifact]:
+        sql_tables: list[str] = []
+        try:
+            ast = sqlglot.parse_one(accepted_sql, read=dialect)
+            sql_tables = [tbl.name for _, tbl in physical_tables(ast, dialect) if tbl.name]
+        except Exception:
+            pass
+        seed_query = f"{question} {' '.join(sql_tables)}".strip()
+        subgraph = self.ontology.retrieve_subgraph(
+            seed_query,
+            principal=principal,
+            max_tables=max(self.max_subgraph_tables, len(sql_tables) + 2),
+        )
         extracted = self.generalizability.classify_and_extract_learnings(
             question=question,
             principal=principal,
             verified_sql=accepted_sql,
             dialect=dialect,
+            value_matches=subgraph.value_matches,
             user_correction_note=correction_note,
             verified_by_execution=verified_by_execution,
         )
@@ -717,13 +824,18 @@ class EnterpriseNL2SQLAgentEngine:
         )
         return extracted
 
-    def probe_zero_row_value_mismatch(self, sql: str, dialect: str) -> str | None:
+    def probe_zero_row_value_mismatch(self, sql: str, dialect: str, principal: AuthPrincipal) -> str | None:
+        """Suggest a stored top value for a literal that matched nothing. Quotes only sketches of
+        tables the SQL really reads and the caller may read, and none to row-filtered callers
+        (sketches are profiled without row filters). Fails closed: any error gives no hint."""
         try:
             ast = sqlglot.parse_one(sql, read=dialect)
+            # The assets the SQL reads, each named by its own provider's rules (`identifiers`).
+            index = self.ontology.name_index(dialect)
+            read = [index.lookup(tbl, dialect)[1] for _, tbl in physical_tables(ast, dialect)]
+            sql_assets = {asset_key(node.asset_fqn) for node in read if node is not None}
         except Exception:
             return None
-
-        sql_tables = {t.name.lower() for t in ast.find_all(exp.Table) if t.name}
         for eq in ast.find_all(exp.EQ):
             if (
                 isinstance(eq.left, exp.Column)
@@ -733,10 +845,14 @@ class EnterpriseNL2SQLAgentEngine:
                 col_name = eq.left.name
                 bad_val = str(eq.right.this)
                 bad_norm = bad_val.lower()
+                if not bad_norm.strip():  # '' is a substring of every value
+                    continue
                 for (_, sk_col_lower), sketch in self.ontology._sketches.items():
                     if sk_col_lower != col_name.lower():
                         continue
-                    if sketch.asset_fqn.split(".")[-1].lower() not in sql_tables:
+                    if asset_key(sketch.asset_fqn) not in sql_assets:
+                        continue
+                    if not self.ontology.visible(principal, [sketch.asset_fqn], values=True):
                         continue
                     for top_v in sketch.top_values:
                         tv_low = top_v.lower()

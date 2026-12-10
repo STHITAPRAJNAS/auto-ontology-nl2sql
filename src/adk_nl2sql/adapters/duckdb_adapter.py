@@ -10,9 +10,9 @@ from typing import Any
 import duckdb
 import pyarrow as pa
 import sqlglot
-import sqlglot.expressions as exp
 import yaml
 
+from ..identifiers import Defaults, engine_fqn, name_key, split_name
 from ..models import (
     AssetTier,
     AuthPrincipal,
@@ -26,6 +26,7 @@ from ..models import (
     SyncReport,
     TableMetadata,
 )
+from ..ontology.ast_linter import render_sql
 from .base import DataPlatformPort
 
 logger = logging.getLogger(__name__)
@@ -100,11 +101,17 @@ class DuckDBAdapter(DataPlatformPort):
         )
         self._query_history: list[HistoricalQueryEvent] = list(seed_query_history or [])
         self._lineage: list[LineageEdge] = list(seed_lineage or [])
-        self._overrides = {k.lower(): v for k, v in (table_metadata_overrides or {}).items()}
+        # Keyed by table name as DuckDB resolves it (`identifiers.name_key`).
+        self._overrides = {name_key(k, "duckdb"): v for k, v in (table_metadata_overrides or {}).items()}
 
     @property
     def capabilities(self) -> ProviderCapabilities:
         return self._capabilities
+
+    def default_qualifiers(self) -> Defaults:
+        with self._conn.cursor() as cur:  # a cursor, as execution uses
+            row = cur.execute("SELECT current_database(), current_schema()").fetchone()
+        return tuple(engine_fqn([p], "duckdb") for p in row)
 
     @property
     def connection(self) -> duckdb.DuckDBPyConnection:
@@ -154,7 +161,7 @@ class DuckDBAdapter(DataPlatformPort):
                     )
                     self.execute_ddl(f"CREATE TABLE {quote_ident(tbl)} ({col_defs})")
 
-                self._overrides[tbl.lower()] = {
+                self._overrides[name_key(engine_fqn((tbl,), "duckdb"), "duckdb")] = {
                     "primary_keys": pk_cols,
                     "foreign_keys": fk_map,
                 }
@@ -214,13 +221,9 @@ class DuckDBAdapter(DataPlatformPort):
         return pa.Table.from_arrays(arrays, names=list(col_names))
 
     def transpile_sql(self, sql: str, source_dialect: str | None = None) -> str:
-        """Transpiles canonical/SQLite/backtick SQL cleanly into DuckDB dialect."""
+        """Transpiles canonical/SQLite/backtick SQL into DuckDB dialect. SQLite is only a fallback
+        for text the source dialect cannot parse, as in the linter, so what runs is what was checked."""
         target = self.capabilities.sqlglot_dialect
-        if "`" in sql and source_dialect in (None, "duckdb"):
-            try:
-                return sqlglot.parse_one(sql, read="sqlite").sql(dialect=target)
-            except Exception:
-                pass
         try:
             return sqlglot.parse_one(sql, read=source_dialect).sql(dialect=target)
         except Exception:
@@ -260,7 +263,7 @@ class DuckDBAdapter(DataPlatformPort):
             SELECT constraint_type, constraint_column_names, referenced_table,
                    referenced_column_names
             FROM duckdb_constraints()
-            WHERE schema_name = ? AND table_name = ?
+            WHERE database_name = current_database() AND schema_name = ? AND table_name = ?
               AND constraint_type IN ('PRIMARY KEY', 'FOREIGN KEY')
             """,
             [schema_name, table_name],
@@ -271,7 +274,7 @@ class DuckDBAdapter(DataPlatformPort):
             if ctype == "PRIMARY KEY":
                 pk = list(cols)
             elif len(cols) == 1 and ref_table and len(ref_cols or []) == 1:
-                ref = ref_table if schema_name == "main" else f"{schema_name}.{ref_table}"
+                ref = engine_fqn((ref_table,) if schema_name == "main" else (schema_name, ref_table), "duckdb")
                 fks[cols[0]] = f"{ref}.{ref_cols[0]}"
         return pk, fks
 
@@ -283,6 +286,7 @@ class DuckDBAdapter(DataPlatformPort):
             SELECT table_schema, table_name, table_type
             FROM information_schema.tables
             WHERE table_schema NOT IN ('information_schema', 'pg_catalog')
+              AND table_catalog = current_database()  -- names are stored without a database part
             ORDER BY table_schema, table_name
             """
         ).fetchall()
@@ -292,18 +296,18 @@ class DuckDBAdapter(DataPlatformPort):
         for schema_name, table_name, table_type in rows:
             if schema_filter and schema_name.lower() not in schema_filter:
                 continue
-            fqn = f"{schema_name}.{table_name}" if schema_name != "main" else table_name
+            fqn = engine_fqn((schema_name, table_name) if schema_name != "main" else (table_name,), "duckdb")
             col_rows = self._conn.execute(
                 """
                 SELECT column_name, data_type, is_nullable
                 FROM information_schema.columns
-                WHERE table_schema = ? AND table_name = ?
+                WHERE table_catalog = current_database() AND table_schema = ? AND table_name = ?
                 ORDER BY ordinal_position
                 """,
                 [schema_name, table_name],
             ).fetchall()
 
-            override = self._overrides.get(fqn.lower(), {})
+            override = self._overrides.get(name_key(fqn, "duckdb"), {})
             declared_pk, declared_fks = self._declared_constraints(schema_name, table_name)
             pk_cols = {c.lower() for c in override.get("primary_keys", declared_pk)}
             part_cols = {c.lower() for c in override.get("partition_columns", [])}
@@ -370,7 +374,7 @@ class DuckDBAdapter(DataPlatformPort):
             """
             SELECT column_name, data_type
             FROM information_schema.columns
-            WHERE table_schema = ? AND table_name = ?
+            WHERE table_catalog = current_database() AND table_schema = ? AND table_name = ?
             ORDER BY ordinal_position
             """,
             [schema_name, table_name],
@@ -444,9 +448,9 @@ class DuckDBAdapter(DataPlatformPort):
                 {
                     "metric_id": m.metric_id,
                     "display_name": m.display_name,
-                    "expression": m.canonical_sql_expr,
+                    "expression": render_sql(m.canonical_sql_expr, m.sql_dialect, "duckdb"),
                     "source_assets": m.source_assets,
-                    "required_filters": m.required_filters,
+                    "required_filters": [render_sql(f, m.sql_dialect, "duckdb") for f in m.required_filters],
                 },
                 sort_keys=False,
             )
@@ -465,11 +469,8 @@ class DuckDBAdapter(DataPlatformPort):
         self, sql: str, principal: AuthPrincipal
     ) -> DryRunDiagnostics:
         try:
-            native_sql = self._apply_rls_filters(
-                self.transpile_sql(sql, source_dialect=self.capabilities.sqlglot_dialect),
-                principal,
-            )
-            plan_rows = self._conn.execute(f"EXPLAIN (FORMAT JSON) {native_sql}").fetchall()
+            self.check_engine_sql(sql, principal)  # engine text (`engine_sql`), run unchanged
+            plan_rows = self._conn.execute(f"EXPLAIN (FORMAT JSON) {sql}").fetchall()
             raw_json = plan_rows[0][1] if plan_rows and len(plan_rows[0]) > 1 else "[]"
             est_rows = 100
             try:
@@ -511,11 +512,9 @@ class DuckDBAdapter(DataPlatformPort):
         Returns at most `row_limit` rows (None = unbounded). If more rows existed the result is
         flagged (`is_truncated(table)` is True) and a warning is logged, never cut silently.
         """
-        native_sql = self._apply_rls_filters(
-            self.transpile_sql(sql, source_dialect=self.capabilities.sqlglot_dialect),
-            principal,
-        )
-        bounded_sql = native_sql.rstrip().rstrip(";")
+        # DuckDB does not enforce `row_filter_attributes` (a known limit): only grants apply here.
+        self.check_engine_sql(sql, principal)  # engine text (`engine_sql`), run unchanged
+        bounded_sql = sql.rstrip().rstrip(";")
         if row_limit is not None:
             # One extra row so truncation is detected.
             bounded_sql = f"SELECT * FROM ({bounded_sql}) AS _q LIMIT {int(row_limit) + 1}"
@@ -530,29 +529,9 @@ class DuckDBAdapter(DataPlatformPort):
                     tbl = rel.arrow().read_all()
         return apply_row_limit(tbl, row_limit)
 
-    def _apply_rls_filters(self, sql: str, principal: AuthPrincipal) -> str:
-        """Enforces OBO row-level security attributes if configured on the caller's AuthPrincipal."""
-        if not principal.row_filter_attributes:
-            return sql
-        try:
-            ast = sqlglot.parse_one(sql, read=self.capabilities.sqlglot_dialect)
-            for table_node in ast.find_all(exp.Table):
-                tbl_fqn = ".".join(
-                    p for p in (table_node.catalog, table_node.db, table_node.name) if p
-                )
-                if not principal.can_access_asset(tbl_fqn):
-                    raise PermissionError(
-                        f"Principal {principal.user_id!r} denied access to {tbl_fqn!r}"
-                    )
-            return ast.sql(dialect=self.capabilities.sqlglot_dialect)
-        except PermissionError:
-            raise
-        except Exception:
-            return sql
-
     @staticmethod
     def _split_fqn(asset_fqn: str) -> tuple[str, str]:
-        parts = asset_fqn.split(".")
+        parts = [t for t, _ in split_name(asset_fqn)]
         if len(parts) == 1:
             return "main", parts[0]
         return parts[-2], parts[-1]

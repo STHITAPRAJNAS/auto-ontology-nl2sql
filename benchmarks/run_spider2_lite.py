@@ -81,7 +81,7 @@ async def run_agent(tasks, model, out_dir: Path, timeout_s: float, engine_opts: 
     from adk_nl2sql.agents import EnterpriseNL2SQLAgentEngine
 
     errors: dict[str, str | None] = {}
-    principal = AuthPrincipal(user_id="bench", tenant_id="spider2")
+    principal = AuthPrincipal(user_id="bench", tenant_id="spider2", allowed_catalogs=("*",))
     for db in sorted({t["db"] for t in tasks}):
         duck = DuckDBAdapter(provider_id=f"duck_{db}")
         duck.load_sqlite_database(str(DB_DIR / f"{db}.sqlite"))
@@ -103,7 +103,7 @@ async def run_agent(tasks, model, out_dir: Path, timeout_s: float, engine_opts: 
                     errors[iid] = f"no SQL ({resp.execution_path})"
                     continue
                 (out_dir / f"{iid}.sql").write_text(resp.sql, encoding="utf-8")
-                tbl = await duck.execute_arrow(resp.sql, principal=principal, row_limit=None)
+                tbl = await duck.execute_arrow(duck.engine_sql(resp.sql), principal=principal, row_limit=None)
                 write_csv(out_dir / f"{iid}.csv", list(tbl.column_names), tbl.to_pylist())
                 errors[iid] = None
             except Exception as exc:  # scored as wrong; recorded for the report

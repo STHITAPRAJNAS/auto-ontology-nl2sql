@@ -21,6 +21,7 @@ from adk_nl2sql import (
 )
 from adk_nl2sql.agents import EnterpriseNL2SQLAgentEngine
 from adk_nl2sql.agents.assistant import NL2SQLAssistant
+from adk_nl2sql.ontology.ast_linter import AccessRefusal
 from adk_nl2sql.operations import NL2SQLOperations
 
 
@@ -44,8 +45,8 @@ class ScriptedLlm(BaseLlm):
         yield LlmResponse(content=types.Content(role="model", parts=[types.Part(function_call=call)]))
 
 
-ANALYST = AuthPrincipal(user_id="ana", tenant_id="acme", roles=("analyst",))
-STEWARD = AuthPrincipal(user_id="sam", tenant_id="acme", roles=("analyst", "data_steward"))
+ANALYST = AuthPrincipal(user_id="ana", tenant_id="acme", roles=("analyst",), allowed_catalogs=("*",))
+STEWARD = AuthPrincipal(user_id="sam", tenant_id="acme", roles=("analyst", "data_steward"), allowed_catalogs=("*",))
 
 
 async def _engine() -> EnterpriseNL2SQLAgentEngine:
@@ -165,11 +166,15 @@ async def test_assistant_sessions_persist_in_postgres() -> None:
 
     # A brand-new service instance (as after a restart) finds the same conversation.
     restarted = DatabaseSessionService(db_url=SESSION_DB)
-    sess = await restarted.get_session(app_name="nl2sql_assistant", user_id="acme:ana", session_id=sid)
+    sess = await restarted.get_session(app_name="nl2sql_assistant", user_id=ANALYST.key, session_id=sid)
     assert sess is not None
     assert any(e.get_function_calls() for e in sess.events)
     # Another user can't load it under their own id.
-    assert await restarted.get_session(app_name="nl2sql_assistant", user_id="acme:eve", session_id=sid) is None
+    assert await restarted.get_session(app_name="nl2sql_assistant", user_id='["acme", "eve"]', session_id=sid) is None
+    # A non-ASCII id fits ADK's varchar(128) user_id (the key is not \u-escaped).
+    hindi = ANALYST.model_copy(update={"user_id": "राजेश.कुमार.शर्मा@उदाहरण.भारत", "tenant_id": "जन-आदेश"})
+    await first.chat(hindi, "what tables are there?", session_id=sid)
+    assert await restarted.get_session(app_name="nl2sql_assistant", user_id=hindi.key, session_id=sid)
 
 
 @pytest.mark.asyncio
@@ -192,3 +197,38 @@ async def test_analyst_teaching_is_quarantined_until_corroborated() -> None:
 
     taught = [a for a in engine.memory.all_artifacts() if a.author_user_id == ANALYST.user_id]
     assert taught and all(a.scope != ShareScope.TENANT_SHARED for a in taught)
+
+
+# X1: the assistant's ask_data returns the learning ids give_answer_feedback takes, and trust.
+async def test_assistant_ask_data_returns_learnings_and_trust() -> None:
+    from test_steward_surfaces import ANALYST as STEWARD_TEST_ANALYST
+    from test_steward_surfaces import _ops
+
+    from adk_nl2sql.agents import assistant
+    from adk_nl2sql.security import principal_context
+
+    tools = {f.__name__: f for f in assistant.build_assistant_tools(await _ops())}
+    with principal_context(STEWARD_TEST_ANALYST):
+        await tools["teach_sql"]("How many orders are there?", "SELECT COUNT(*) AS n FROM orders")
+        out = await tools["ask_data"]("How many orders are there?")
+        assert {"applied_shared_learnings", "pending_learnings", "trusted", "trusted_source"} <= out["result"].keys()
+        (lid,) = out["result"]["applied_shared_learnings"] + out["result"]["pending_learnings"]
+        fb = await tools["give_answer_feedback"](lid, False)
+    assert fb == {"result": {"learning_id": lid, "recorded": "wrong"}}, fb
+
+
+# R3: a boundary refusal at an operations catch site is logged with user, provider and code.
+async def test_operations_log_boundary_refusals(monkeypatch, caplog) -> None:
+    from test_steward_surfaces import ANALYST as STEWARD_TEST_ANALYST
+    from test_steward_surfaces import _ops
+
+    from adk_nl2sql.operations import OperationError
+
+    ops = await _ops()
+
+    async def refuse(*a, **k):
+        raise AccessRefusal("NOT_ENGINE_TEXT: not engine text (a caller bug).")
+    monkeypatch.setattr(ops.engine.federated_executor, "execute_federated_sql", refuse)
+    with caplog.at_level("INFO", logger="adk_nl2sql.operations"), pytest.raises(OperationError):
+        await ops._run_checked_sql(STEWARD_TEST_ANALYST, "SELECT COUNT(*) AS n FROM orders")
+    assert "refused for a on federated: NOT_ENGINE_TEXT" in caplog.text

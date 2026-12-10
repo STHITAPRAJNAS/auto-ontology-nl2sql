@@ -43,9 +43,9 @@ async def test_pii_isolation_consensus_sharing_portable_playbook_and_drift_heali
     mem = SharedLearningMemoryService(gen, consensus_threshold=2)
     flywheel = SleepTimeFlywheel(onto, mem, reg)
 
-    alice = AuthPrincipal(user_id="alice", tenant_id="acme_corp")
-    bob = AuthPrincipal(user_id="bob", tenant_id="acme_corp")
-    other_tenant_user = AuthPrincipal(user_id="eve", tenant_id="globex_inc")
+    alice = AuthPrincipal(user_id="alice", tenant_id="acme_corp", allowed_catalogs=("*",))
+    bob = AuthPrincipal(user_id="bob", tenant_id="acme_corp", allowed_catalogs=("*",))
+    other_tenant_user = AuthPrincipal(user_id="eve", tenant_id="globex_inc", allowed_catalogs=("*",))
 
     # 1. Personal PII / rep_email filter MUST stay strictly in PRIVATE_USER (never visible to Bob!)
     priv_arts = gen.classify_and_extract_learnings(
@@ -78,7 +78,7 @@ async def test_pii_isolation_consensus_sharing_portable_playbook_and_drift_heali
         user_correction_note=rule_note,
     )
     await mem.ingest_artifacts(cand_alice)
-    charlie = AuthPrincipal(user_id="charlie", tenant_id="acme_corp")
+    charlie = AuthPrincipal(user_id="charlie", tenant_id="acme_corp", allowed_catalogs=("*",))
     # Charlie cannot see uncorroborated candidate yet:
     assert mem.retrieve_applicable_learnings("Total customer revenue", charlie) == []
 

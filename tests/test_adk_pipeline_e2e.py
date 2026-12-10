@@ -104,8 +104,8 @@ async def _build_enterprise_multi_cloud_engine() -> EnterpriseNL2SQLAgentEngine:
 @pytest.mark.asyncio
 async def test_adk_e2e_fanout_self_repair_cross_user_sharing_and_tier0_fast_path() -> None:
     engine = await _build_enterprise_multi_cloud_engine()
-    alice = AuthPrincipal(user_id="alice", tenant_id="enterprise_alpha")
-    bob = AuthPrincipal(user_id="bob", tenant_id="enterprise_alpha")
+    alice = AuthPrincipal(user_id="alice", tenant_id="enterprise_alpha", allowed_catalogs=("*",))
+    bob = AuthPrincipal(user_id="bob", tenant_id="enterprise_alpha", allowed_catalogs=("*",))
 
     # --- Turn 1 (Alice): Asks 1:N Fan-Out Query (Orders + Promotions) ---
     # Iteration 1 hits `JOIN_FANOUT_TRAP` in `before_tool_callback` (preventing 2x inflation of order 101's 1000.0!).
@@ -123,6 +123,7 @@ async def test_adk_e2e_fanout_self_repair_cross_user_sharing_and_tier0_fast_path
     assert total_disc == 180.0  # 50 + 30 + 100
     assert len(r1.newly_shared_learnings) >= 2  # TENANT_SHARED grain rule + template + PORTABLE_PLAYBOOK!
     assert len(engine.flywheel.dpo_dataset) == 1
+    assert not r1.trusted  # freshly generated SQL is never badged trusted
 
     # --- Turn 2 (Bob - Different User!): Asks a DIFFERENT grouping ("by segment") with promotions ---
     # Because Alice's `GRAIN_JOIN_RULE` & `PORTABLE_PLAYBOOK` were automatically shared across `enterprise_alpha`,
@@ -141,6 +142,10 @@ async def test_adk_e2e_fanout_self_repair_cross_user_sharing_and_tier0_fast_path
     assert r3.execution_path == "tier2_self_repaired"
     assert r3.iterations_used == 2
     assert r3.rows == [{"net_revenue": 1000.0}]
+    # The template learned from r3 waits in quarantine until Alice confirms the answer.
+    assert r3.pending_learnings
+    for lid in r3.pending_learnings:
+        await engine.memory.record_feedback(lid, alice, correct=True)
 
     # --- Turn 4 (Bob): Parameterized Skeleton Cache Fast-Path (<20ms, 0 LLM calls!) ---
     # Alice's verified template `"what was net revenue in __SLOT_VAL_REGION_CODE__ in __SLOT_YEAR_0__"`
@@ -150,12 +155,14 @@ async def test_adk_e2e_fanout_self_repair_cross_user_sharing_and_tier0_fast_path
     assert r4.iterations_used == 0
     assert r4.rows == [{"net_revenue": 800.0}]
     assert r4.latency_ms < 50.0
+    # Alice confirmed her own answer: shared for Tier-0, but not trusted without a steward.
+    assert not r4.trusted and r4.trusted_source == ""
 
 
 @pytest.mark.asyncio
 async def test_adk_federated_cross_cloud_and_fastapi_surface() -> None:
     engine = await _build_enterprise_multi_cloud_engine()
-    cfo = AuthPrincipal(user_id="cfo_user", tenant_id="enterprise_alpha")
+    cfo = AuthPrincipal(user_id="cfo_user", tenant_id="enterprise_alpha", allowed_catalogs=("*",))
     app = create_app(engine, api_keys={"cfo-key": cfo})
 
     transport = httpx.ASGITransport(app=app)
@@ -177,3 +184,33 @@ async def test_adk_federated_cross_cloud_and_fastapi_surface() -> None:
         assert body["execution_path"] == "federated_multi_db"
         assert set(body["provider_ids"]) == {"databricks_lakehouse", "snowflake_warehouse"}
         assert len(body["rows"]) == 3
+
+
+# A verified template that hits a function the deployment does not allow is not the template's
+# fault (an admin may allow it later): no down-vote, as for the caller's missing table access.
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", ["FUNCTION_NOT_ALLOWED", "TYPE_NOT_ALLOWED"])
+async def test_tier0_template_refused_by_the_function_rule_is_not_down_voted(code: str) -> None:
+    from adk_nl2sql.models import LinterIssue
+
+    engine = await _build_enterprise_multi_cloud_engine()
+    alice = AuthPrincipal(user_id="alice", tenant_id="enterprise_alpha", allowed_catalogs=("*",))
+    bob = AuthPrincipal(user_id="bob", tenant_id="enterprise_alpha", allowed_catalogs=("*",))
+    r3 = await engine.ask("What was net revenue in DACH in 2026?", principal=alice)
+    for lid in r3.pending_learnings:
+        await engine.memory.record_feedback(lid, alice, correct=True)
+
+    real_lint, real_feedback, votes = engine.linter.lint, engine.memory.record_feedback, []
+
+    def lint_once(*a, **k):
+        engine.linter.lint = real_lint
+        return [LinterIssue(code=code, severity="error", message="m", repair_hint="h")]
+
+    async def spy(artifact_id, principal, correct):
+        votes.append(correct)
+        return await real_feedback(artifact_id, principal, correct=correct)
+
+    engine.linter.lint, engine.memory.record_feedback = lint_once, spy
+    r4 = await engine.ask("What was net revenue in DACH in 2025?", principal=bob)
+    assert engine.linter.lint is real_lint  # the Tier-0 lint ran and was refused
+    assert r4.execution_path != "tier0_template_cache" and False not in votes

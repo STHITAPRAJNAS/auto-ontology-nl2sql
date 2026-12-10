@@ -22,5 +22,39 @@ services:
       timeout: 3s
       retries: 20
 
+  # ---- `test` profile: clean Linux run of the full suite against a fresh database.
+  # Run under its own project name and name the services, so `postgres` above is never touched:
+  #   docker compose -p nl2sql-test --profile test up --build --abort-on-container-exit --exit-code-from app-tests postgres-test app-tests
+  #   docker compose -p nl2sql-test --profile test down -v
+  postgres-test:
+    profiles: ["test"]
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: nl2sql
+      POSTGRES_PASSWORD: nl2sql_local
+      POSTGRES_DB: nl2sql_memory
+      PGPORT: "5435"  # tests hard-code localhost:5435; app-tests shares this network namespace
+    # No host port: reachable only from app-tests.
+    volumes:
+      - ../adk-memory-platform/docs/sql/001_postgres_rls_and_partitions.sql:/docker-entrypoint-initdb.d/001_memory_platform.sql:ro
+      - ./docker/002_warehouse.sql:/docker-entrypoint-initdb.d/002_warehouse.sql:ro
+      - nl2sql_pgdata_test:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U nl2sql -d nl2sql_memory"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  app-tests:
+    profiles: ["test"]
+    build: .
+    network_mode: "service:postgres-test"
+    depends_on:
+      postgres-test:
+        condition: service_healthy
+    environment:
+      NL2SQL_MEMORY_DSN: postgresql://nl2sql:nl2sql_local@localhost:5435/nl2sql_memory
+
 volumes:
   nl2sql_pgdata:
+  nl2sql_pgdata_test:

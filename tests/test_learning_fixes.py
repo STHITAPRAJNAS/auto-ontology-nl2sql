@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pytest
+import sqlglot
 
 from adk_nl2sql import (
     ArtifactKind,
@@ -15,10 +16,12 @@ from adk_nl2sql import (
     ShareScope,
     SleepTimeFlywheel,
 )
+from adk_nl2sql.learning.generalizability import QuestionSkeleton
+from adk_nl2sql.ontology.graph import EnterpriseOntologyGraph
 
 T = "tenant_a"
-ALICE = AuthPrincipal(user_id="alice", tenant_id=T)
-BOB = AuthPrincipal(user_id="bob", tenant_id=T)
+ALICE = AuthPrincipal(user_id="alice", tenant_id=T, allowed_catalogs=("*",))
+BOB = AuthPrincipal(user_id="bob", tenant_id=T, allowed_catalogs=("*",))
 
 
 async def _setup():
@@ -44,6 +47,16 @@ def _learn(gen, question, sql, principal=ALICE, **kw):
     )
 
 
+async def _learn_confirmed(mem, gen, question, sql, principal=ALICE):
+    """Ingest, then the author confirms the answer: only then is the template shared."""
+    arts = _learn(gen, question, sql, principal=principal)
+    await mem.ingest_artifacts(arts)
+    for a in arts:
+        if a.kind == ArtifactKind.VERIFIED_TEMPLATE:
+            await mem.record_feedback(a.artifact_id, principal, correct=True)
+    return arts
+
+
 async def test_masked_slot_without_sql_literal_is_never_served() -> None:
     _, onto, gen, mem = await _setup()
     arts = _learn(
@@ -56,7 +69,7 @@ async def test_masked_slot_without_sql_literal_is_never_served() -> None:
     assert mem.lookup_tier0_template("Revenue in 2024 Q2", ALICE, onto.schema_version_hash()) is None
 
     # A slot that does map to a literal is parameterized and re-bound.
-    await mem.ingest_artifacts(_learn(gen, "Revenue in 2024", "SELECT SUM(amount) FROM sales WHERE yr = 2024"))
+    await _learn_confirmed(mem, gen, "Revenue in 2024", "SELECT SUM(amount) FROM sales WHERE yr = 2024")
     hit = mem.lookup_tier0_template("Revenue in 2025", BOB, onto.schema_version_hash())
     assert hit is not None and "2025" in hit[1] and "2024" not in hit[1]
 
@@ -64,7 +77,7 @@ async def test_masked_slot_without_sql_literal_is_never_served() -> None:
 async def test_misses_demote_then_invalidate_and_newer_sql_supersedes() -> None:
     _, onto, gen, mem = await _setup()
     h = onto.schema_version_hash()
-    await mem.ingest_artifacts(_learn(gen, "Revenue in 2024", "SELECT SUM(amount) FROM sales WHERE yr = 2024"))
+    await _learn_confirmed(mem, gen, "Revenue in 2024", "SELECT SUM(amount) FROM sales WHERE yr = 2024")
     art, _ = mem.lookup_tier0_template("Revenue in 2024", ALICE, h)
 
     await mem.record_feedback(art.artifact_id, BOB, correct=False)
@@ -72,20 +85,34 @@ async def test_misses_demote_then_invalidate_and_newer_sql_supersedes() -> None:
     assert art.invalidated_at is None
     await mem.record_feedback(art.artifact_id, BOB, correct=False)
     assert art.invalidated_at is None  # the same user's repeat vote doesn't count
-    await mem.record_feedback(art.artifact_id, AuthPrincipal(user_id="carol", tenant_id=T), correct=False)
+    await mem.record_feedback(art.artifact_id, AuthPrincipal(user_id="carol", tenant_id=T, allowed_catalogs=("*",)), correct=False)
     assert art.invalidated_at is not None  # a second distinct user retires it
 
     newer = "SELECT SUM(amount) - 0 FROM sales WHERE yr = 2024"
-    await mem.ingest_artifacts(_learn(gen, "Revenue in 2024", newer, principal=BOB))
+    await _learn_confirmed(mem, gen, "Revenue in 2024", newer, principal=BOB)
     hit = mem.lookup_tier0_template("Revenue in 2024", ALICE, h)
     assert hit is not None and "- 0" in hit[1]
     # Feedback is refused for principals of another tenant
-    assert await mem.record_feedback(art.artifact_id, AuthPrincipal(user_id="eve", tenant_id="b"), correct=False) is None
+    assert await mem.record_feedback(art.artifact_id, AuthPrincipal(user_id="eve", tenant_id="b", allowed_catalogs=("*",)), correct=False) is None
+
+
+async def test_executed_template_waits_for_confirmation_or_consensus() -> None:
+    _, onto, gen, mem = await _setup()
+    h = onto.schema_version_hash()
+    arts = _learn(gen, "Revenue in 2024", "SELECT SUM(amount) FROM sales WHERE yr = 2024")
+    tmpl = next(a for a in arts if a.kind == ArtifactKind.VERIFIED_TEMPLATE)
+    assert not any(a.kind == ArtifactKind.PORTABLE_AST_PLAYBOOK for a in arts)  # ran != proven
+    await mem.ingest_artifacts(arts)
+    assert mem.lookup_tier0_template("Revenue in 2025", ALICE, h) is None  # quarantined
+    assert tmpl.artifact_id not in {a.artifact_id for a in mem.list_visible(BOB)}
+    # A second user independently reaching the same template is consensus.
+    await mem.ingest_artifacts(_learn(gen, "Revenue in 2024", "SELECT SUM(amount) FROM sales WHERE yr = 2024", principal=BOB))
+    assert mem.lookup_tier0_template("Revenue in 2025", ALICE, h) is not None
 
 
 async def test_tier0_lookup_does_not_scan_all_artifacts() -> None:
     _, onto, gen, mem = await _setup()
-    await mem.ingest_artifacts(_learn(gen, "Revenue in 2024", "SELECT SUM(amount) FROM sales WHERE yr = 2024"))
+    await _learn_confirmed(mem, gen, "Revenue in 2024", "SELECT SUM(amount) FROM sales WHERE yr = 2024")
 
     class NoScan(dict):
         def values(self):  # type: ignore[override]
@@ -106,11 +133,11 @@ async def test_only_owner_or_tenant_admin_may_delete() -> None:
     await mem.ingest_artifacts(priv)
     pid = priv[0].artifact_id
     assert priv[0].scope == ShareScope.PRIVATE_USER
-    with pytest.raises(PermissionError):
-        await mem.delete_artifact(pid, BOB)
-    with pytest.raises(PermissionError):
-        await mem.delete_memory(app_name="x", user_id="bob", memory_id=pid)
-    admin = AuthPrincipal(user_id="root", tenant_id=T, roles=("tenant_admin",))
+    # Bob cannot see Alice's private learning, so it reads as missing (no existence oracle).
+    assert not await mem.delete_artifact(pid, BOB)
+    await mem.delete_memory(app_name="x", user_id="bob", memory_id=pid)
+    assert any(a.artifact_id == pid for a in mem.all_artifacts())
+    admin = AuthPrincipal(user_id="root", tenant_id=T, roles=("tenant_admin",), allowed_catalogs=("*",))
     assert await mem.delete_artifact(pid, admin)
     assert all(a.artifact_id != pid for a in mem.all_artifacts(include_invalidated=True))
 
@@ -165,6 +192,39 @@ async def test_portable_playbook_masks_numbers_ctes_and_aliases() -> None:
     assert "__CTE_1__" in anon and "__NUM_LIT__" in anon
 
 
+async def test_portable_playbook_keeps_no_tenant_text() -> None:
+    # Comments, USING columns, STRUCT keys and dollar/hex strings are placeholders or dropped.
+    _, _, gen, _ = await _setup()
+    sql = ("WITH t AS (SELECT cust, COUNT(*) AS n FROM sales GROUP BY cust) /* vip: jane */ "
+           "SELECT {'acme_key': s.amount} AS v, NULLIF(s.amount, 0) FROM sales s JOIN t USING (cust) "
+           "WHERE s.note <> $$acme_lit$$")
+    _, anon = gen.deidentify_to_portable_playbook(sql, dialect="duckdb")
+    for leak in ("jane", "cust", "acme_key", "acme_lit", "amount", "note"):
+        assert leak not in anon, (leak, anon)
+    assert "GROUP BY" in anon and "USING (__COL_" in anon
+    _, anon = gen.deidentify_to_portable_playbook(
+        "SELECT NULLIF(a, 0) FROM t WHERE b = x'6a616e65'", dialect="sqlite")
+    assert "6a616e65" not in anon and "1784770149" not in anon and "__STR_LIT__" in anon
+
+
+async def test_portable_playbook_keeps_within_group_percentiles() -> None:
+    _, _, gen, _ = await _setup()
+    out = gen.deidentify_to_portable_playbook(
+        "WITH t AS (SELECT region, SUM(amount) AS s FROM sales GROUP BY region) "
+        "SELECT PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY t.s) FROM t", dialect="postgres")
+    assert out is not None and "WITHIN GROUP" in out[1] and "region" not in out[1], out
+    _, anon = gen.deidentify_to_portable_playbook(
+        "SELECT NULLIF(a, 0) FROM t WHERE b = U&'acme_lit'", dialect="postgres")
+    assert "acme_lit" not in anon and "__STR_LIT__" in anon
+
+
+async def test_portable_playbook_fails_closed_on_unknown_text() -> None:
+    # A tenant UDF name (Anonymous function) is text the allow-list cannot vouch for.
+    _, _, gen, _ = await _setup()
+    assert gen.deidentify_to_portable_playbook(
+        "SELECT acme_secret_udf(NULLIF(a, 0)) FROM t", dialect="duckdb") is None
+
+
 async def test_taught_sql_is_unverified_and_one_author_cannot_reach_consensus() -> None:
     _, _, gen, mem = await _setup()
     taught = _learn(gen, "Total revenue", "SELECT SUM(amount) FROM sales", user_correction_note="exclude refunds")
@@ -188,7 +248,7 @@ async def test_portable_playbook_demotion_needs_platform_admin() -> None:
         tenant_id="*", author_user_id="sys", title="t", trigger_skeleton="t", rule_instruction="r",
     )
     mem._artifacts["pb1"] = art
-    outsider = AuthPrincipal(user_id="x", tenant_id="other")
+    outsider = AuthPrincipal(user_id="x", tenant_id="other", allowed_catalogs=("*",))
     with pytest.raises(PermissionError):
         await mem.record_feedback("pb1", outsider, correct=False)
     assert art.beta_misses == 0
@@ -205,10 +265,88 @@ async def test_only_steward_may_replace_shared_template_sql() -> None:
     assert art.scope == ShareScope.TENANT_SHARED
 
     evil = "SELECT SUM(amount) * 0 FROM sales WHERE yr = 2024"
-    mallory = AuthPrincipal(user_id="mallory", tenant_id=T)
+    mallory = AuthPrincipal(user_id="mallory", tenant_id=T, allowed_catalogs=("*",))
     await mem.ingest_artifacts(_learn(gen, "Revenue in 2024", evil, principal=mallory, verified_by_execution=True))
     assert "* 0" not in mem.lookup_tier0_template("Revenue in 2024", ALICE, h)[1]
 
     await mem.ingest_artifacts(_learn(gen, "Revenue in 2024", evil, principal=mallory, verified_by_execution=True),
                                may_replace_shared=True)
     assert "* 0" in mem.lookup_tier0_template("Revenue in 2024", ALICE, h)[1]
+
+
+# Security N2: a slot value is written as one literal, re-escaped for the engine.
+def test_bound_slot_value_stays_one_literal_on_backslash_engines() -> None:
+    gen = GeneralizabilityEngine(EnterpriseOntologyGraph())
+    bound = gen.bind_template_slots("SELECT a FROM t WHERE s = '__SLOT_STR_1__'",
+                                    QuestionSkeleton("q", {"__SLOT_STR_1__": "x\\' OR 1=1 --"}))
+    for dialect in ("databricks", "snowflake"):
+        run = sqlglot.transpile(bound, write=dialect)[0]
+        where = sqlglot.parse_one(run, read=dialect).find(sqlglot.exp.EQ)
+        assert where.expression.this == "x\\' OR 1=1 --", run
+
+
+async def test_steward_taught_string_value_template_hits_tier0_and_rebinds() -> None:
+    from google.adk.models.base_llm import BaseLlm
+
+    from adk_nl2sql.agents import EnterpriseNL2SQLAgentEngine
+    from adk_nl2sql.models import STEWARD_ROLE
+    from adk_nl2sql.operations import NL2SQLOperations
+
+    class FailIfCalledLlm(BaseLlm):
+        model: str = "fail-if-called"
+
+        async def generate_content_async(self, llm_request, stream: bool = False):  # pragma: no cover
+            raise AssertionError("LLM must not be invoked on Tier-0 template hit")
+            yield  # type: ignore[misc]
+
+    reg, onto, _, _ = await _setup()
+    engine = EnterpriseNL2SQLAgentEngine(registry=reg, ontology=onto, model=FailIfCalledLlm())
+    ops = NL2SQLOperations(engine)
+    steward = AuthPrincipal(
+        user_id="sam", tenant_id=T, roles=("analyst", STEWARD_ROLE), allowed_catalogs=("*",)
+    )
+
+    # 1. Profiled string value ('north') in both question and SQL -> parameterized slot template
+    await ops.teach(
+        steward,
+        "What was total sales in north?",
+        "SELECT SUM(amount) AS total FROM sales WHERE region = 'north'",
+    )
+    r_north = await ops.ask(ALICE, "What was total sales in north?")
+    assert r_north.execution_path == "tier0_template_cache" and r_north.trusted
+    assert r_north.rows == [{"total": 10.0}]
+
+    r_south = await ops.ask(BOB, "What was total sales in south?")
+    assert r_south.execution_path == "tier0_template_cache" and r_south.trusted
+    assert r_south.rows == [{"total": 20.0}]
+
+    # 2. Profiled value mentioned in question but NOT as a literal in SQL -> exact 0-slot template only
+    await ops.teach(
+        steward,
+        "Special id-1 lookup for north?",
+        "SELECT SUM(amount) AS total FROM sales WHERE id = 1",
+    )
+    r_exact = await ops.ask(ALICE, "Special id-1 lookup for north?")
+    assert r_exact.execution_path == "tier0_template_cache" and r_exact.rows == [{"total": 10.0}]
+    sub_south = onto.retrieve_subgraph("Special id-1 lookup for south?", ALICE)
+    assert (
+        engine.memory.lookup_tier0_template(
+            "Special id-1 lookup for south?",
+            ALICE,
+            onto.schema_version_hash(),
+            value_matches=sub_south.value_matches,
+        )
+        is None
+    )
+
+
+def test_cli_resolves_postgres_schemas_from_flag_or_dsn_search_path() -> None:
+    from adk_nl2sql.cli import _resolve_postgres_schemas
+
+    assert _resolve_postgres_schemas("postgresql://u:p@localhost:5435/warehouse", []) == ("public",)
+    assert _resolve_postgres_schemas(
+        "postgresql://u:p@localhost:5435/warehouse?search_path=pg_catalog,sales,crm", []
+    ) == ("sales", "crm")
+    assert _resolve_postgres_schemas(
+        "postgresql://u:p@localhost:5435/warehouse?search_path=sales", ["finance", "hr"]
+    ) == ("finance", "hr")

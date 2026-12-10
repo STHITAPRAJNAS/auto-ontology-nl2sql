@@ -65,7 +65,7 @@ def _tenant(name: str) -> str:
 
 
 async def test_artifacts_survive_a_fresh_instance(pg, gen) -> None:
-    alice = AuthPrincipal(user_id="alice", tenant_id=_tenant("persist"))
+    alice = AuthPrincipal(user_id="alice", tenant_id=_tenant("persist"), allowed_catalogs=("*",))
     svc = await _open(gen)
     arts = gen.classify_and_extract_learnings(
         question="Revenue in 2024",
@@ -74,6 +74,8 @@ async def test_artifacts_survive_a_fresh_instance(pg, gen) -> None:
         dialect="duckdb",
     )
     await svc.ingest_artifacts(arts)
+    for a in arts:  # the author confirms the answer, which shares the template
+        await svc.record_feedback(a.artifact_id, alice, correct=True)
     await svc.close()
 
     rows = await pg.fetch(
@@ -92,8 +94,8 @@ async def test_artifacts_survive_a_fresh_instance(pg, gen) -> None:
 
 
 async def test_private_artifacts_are_tenant_isolated(pg, gen) -> None:
-    alice = AuthPrincipal(user_id="alice", tenant_id=_tenant("a"))
-    alice_b = AuthPrincipal(user_id="alice", tenant_id=_tenant("b"))
+    alice = AuthPrincipal(user_id="alice", tenant_id=_tenant("a"), allowed_catalogs=("*",))
+    alice_b = AuthPrincipal(user_id="alice", tenant_id=_tenant("b"), allowed_catalogs=("*",))
     svc = await _open(gen)
     priv = gen.classify_and_extract_learnings(
         question="Show my revenue",
@@ -116,7 +118,7 @@ async def test_private_artifacts_are_tenant_isolated(pg, gen) -> None:
 
 
 async def test_demotion_after_misses_persists(pg, gen) -> None:
-    alice = AuthPrincipal(user_id="alice", tenant_id=_tenant("demote"))
+    alice = AuthPrincipal(user_id="alice", tenant_id=_tenant("demote"), allowed_catalogs=("*",))
     svc = await _open(gen)
     arts = gen.classify_and_extract_learnings(
         question="Revenue in 2024",
@@ -126,7 +128,8 @@ async def test_demotion_after_misses_persists(pg, gen) -> None:
     )
     await svc.ingest_artifacts(arts)
     tid = arts[0].artifact_id
-    await svc.record_feedback(tid, alice, correct=False)
+    await svc.record_feedback(tid, alice, correct=True)  # author confirms -> shared
+    await svc.record_feedback(tid, alice.model_copy(update={"user_id": "bob"}), correct=False)
     await svc.record_feedback(tid, alice.model_copy(update={"user_id": "carol"}), correct=False)
     await svc.close()
 
@@ -144,8 +147,8 @@ async def test_demotion_after_misses_persists(pg, gen) -> None:
 
 async def test_delete_by_non_owner_is_refused(pg, gen) -> None:
     tenant = _tenant("del")
-    alice = AuthPrincipal(user_id="alice", tenant_id=tenant)
-    bob = AuthPrincipal(user_id="bob", tenant_id=tenant)
+    alice = AuthPrincipal(user_id="alice", tenant_id=tenant, allowed_catalogs=("*",))
+    bob = AuthPrincipal(user_id="bob", tenant_id=tenant, allowed_catalogs=("*",))
     svc = await _open(gen)
     arts = gen.classify_and_extract_learnings(
         question="Revenue in 2024",
@@ -155,8 +158,7 @@ async def test_delete_by_non_owner_is_refused(pg, gen) -> None:
     )
     await svc.ingest_artifacts(arts)
     aid = arts[0].artifact_id
-    with pytest.raises(PermissionError):
-        await svc.delete_artifact(aid, bob)
+    assert not await svc.delete_artifact(aid, bob)  # not visible to bob: reads as missing
     await svc.close()
 
     count = "SELECT count(*) FROM platform_playbooks WHERE tenant_id = $1 AND playbook_id = $2"

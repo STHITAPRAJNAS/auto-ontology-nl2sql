@@ -101,7 +101,7 @@ async def test_ppr_certification_weights_osi_yaml_adapter_and_semantic_abstentio
 
     sub = onto.retrieve_subgraph(
         "What were total bookings?",
-        principal=AuthPrincipal(user_id="analyst"),
+        principal=AuthPrincipal(user_id="analyst", allowed_catalogs=("*",)),
         max_tables=2,
     )
     assert sub.assets[0].asset_fqn == "fact_orders_certified"
@@ -122,7 +122,7 @@ async def test_ppr_certification_weights_osi_yaml_adapter_and_semantic_abstentio
     engine = EnterpriseNL2SQLAgentEngine(registry=reg, ontology=onto, model=OntologyAwareDeterministicLlm())
     abstained = await engine.ask(
         "What were our TikTok influencer ad impressions in Tokyo?",
-        principal=AuthPrincipal(user_id="analyst"),
+        principal=AuthPrincipal(user_id="analyst", allowed_catalogs=("*",)),
     )
     assert abstained.execution_path == "unanswerable_abstained"
     assert abstained.sql == ""
@@ -131,7 +131,7 @@ async def test_ppr_certification_weights_osi_yaml_adapter_and_semantic_abstentio
     # Valid in-domain query executes cleanly in 1 pass with 0 extra latency!
     valid_resp = await engine.ask(
         "What were total bookings in EMEA?",
-        principal=AuthPrincipal(user_id="analyst"),
+        principal=AuthPrincipal(user_id="analyst", allowed_catalogs=("*",)),
     )
     assert valid_resp.execution_path == "tier1_single_pass"
     assert valid_resp.rows == [{"net_revenue": 2500.0}]

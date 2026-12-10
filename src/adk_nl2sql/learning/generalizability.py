@@ -9,6 +9,7 @@ from dataclasses import dataclass
 import sqlglot
 import sqlglot.expressions as exp
 
+from ..identifiers import asset_key
 from ..models import (
     ArtifactKind,
     AuthPrincipal,
@@ -16,6 +17,7 @@ from ..models import (
     ShareScope,
     ValueAliasMatch,
 )
+from ..ontology.ast_linter import physical_tables
 from ..ontology.graph import EnterpriseOntologyGraph
 from ..security import contains_personal_or_pii_literal
 
@@ -27,6 +29,47 @@ _BRACKET_CODE_RE = re.compile(r"(?:^|;\s*)\[([A-Z][A-Z0-9_]+)\]")
 _LEADING_CODE_RE = re.compile(r"^\s*([A-Z][A-Z0-9_]+)(?::|\s*$)")
 FANOUT_FAILURE_CODES = frozenset({"JOIN_FANOUT_TRAP"})
 ZERO_ROW_FAILURE_CODES = frozenset({"ZERO_ROWS"})
+# Quoted values besides string literals: raw/dollar-quoted, hex, byte, national, bit and Postgres
+# Unicode-escape (U&'..') strings.
+QUOTED_VALUE_NODES = (exp.RawString, exp.HexString, exp.ByteString, exp.National, exp.BitString,
+                      exp.UnicodeString)
+# A portable playbook is rebuilt from these node types only; any other node fails closed.
+_PLAYBOOK_NODES = (
+    exp.Query, exp.With, exp.CTE, exp.TableAlias, exp.Table, exp.Column, exp.Identifier, exp.Alias,
+    exp.Star, exp.From, exp.Join, exp.Where, exp.Group, exp.Having, exp.Qualify, exp.Order,
+    exp.Ordered, exp.Limit, exp.Offset, exp.Window, exp.WindowSpec, exp.Literal, exp.Null,
+    exp.Boolean, exp.DataType, exp.DataTypeParam, exp.Distinct, exp.Interval, exp.Tuple,
+    exp.Binary, exp.Unary, exp.Predicate, exp.Func, exp.Var, exp.WithinGroup,
+)
+_PLACEHOLDER_RE = re.compile(r"__(?:TBL|CTE|ALIAS|COL)_\d+__")
+_LITERAL_PLACEHOLDERS = frozenset({"__STR_LIT__", "__NUM_LIT__"})
+_PLAYBOOK_FUNCS = frozenset({"TRY_DIVIDE", "DIV0NULL"})  # built-ins sqlglot leaves as Anonymous
+_DATE_PARTS = frozenset({"YEAR", "QUARTER", "MONTH", "WEEK", "DAY", "HOUR", "MINUTE", "SECOND"})
+# Keyword-valued text args: join side/kind, OVER, window frames.
+_KEYWORD_ARGS = frozenset({"OVER", "LEFT", "RIGHT", "FULL", "INNER", "OUTER", "CROSS", "SEMI",
+                           "ANTI", "NATURAL", "ROWS", "RANGE", "GROUPS", "UNBOUNDED",
+                           "CURRENT ROW", "PRECEDING", "FOLLOWING"})
+
+
+def _only_placeholders(tree: exp.Expression) -> bool:
+    """Allow-list check of a de-identified tree: known node types, no comments, and the only text
+    is a placeholder, a safe built-in function name, a date part or a join/window keyword."""
+    for n in tree.walk():
+        if not isinstance(n, _PLAYBOOK_NODES) or n.comments:
+            return False
+        if isinstance(n, exp.Identifier):
+            ok = bool(_PLACEHOLDER_RE.fullmatch(n.name))
+        elif isinstance(n, exp.Literal):
+            ok = n.this in _LITERAL_PLACEHOLDERS
+        elif isinstance(n, exp.Anonymous):
+            ok = n.name.upper() in _PLAYBOOK_FUNCS
+        elif isinstance(n, exp.Var):
+            ok = n.name.upper() in _DATE_PARTS
+        else:
+            ok = all(v.upper() in _KEYWORD_ARGS for v in n.args.values() if isinstance(v, str))
+        if not ok:
+            return False
+    return True
 
 
 def failure_codes(reason: str) -> set[str]:
@@ -142,9 +185,10 @@ class GeneralizabilityEngine:
             return None  # template ignores a slot the question sets -> would answer the wrong question
         bound = template_sql
         for slot_token, concrete_val in skeleton.slot_values.items():
-            # Sanitize concrete_val against SQL injection quotes
-            safe_val = str(concrete_val).replace("'", "''")
-            bound = bound.replace(f"'{slot_token}'", f"'{safe_val}'")
+            # Template SQL is in sqlglot's default dialect: sqlglot writes the literal in its
+            # escaping, and engine_sql re-escapes it for the engine (a `\` on Databricks/Snowflake).
+            safe_val = str(concrete_val)
+            bound = bound.replace(f"'{slot_token}'", exp.Literal.string(safe_val).sql())
             if slot_token.startswith("__SLOT_YEAR_") and safe_val.isdigit():
                 bound = bound.replace(slot_token, safe_val)
         if "__SLOT_" in bound:
@@ -156,10 +200,11 @@ class GeneralizabilityEngine:
         self, sql: str, dialect: str = "databricks"
     ) -> tuple[str, str] | None:
         """
-        Strips ALL tenant table names, column names, and string/numeric literals from a complex
-        SQL AST (multi-table CTE pre-aggregation, QUALIFY ranking, safe ratio) so the pure
-        structural SQL pattern can be safely shared across tenants and database engines!
-        Returns `(pattern_name, anonymized_canonical_sql)` or `None` if trivial single-table SELECT.
+        Rebuilds a complex SQL AST (multi-table CTE pre-aggregation, QUALIFY ranking, safe ratio)
+        with every identifier and literal replaced by a placeholder and comments dropped, so only
+        the structural pattern is shared across tenants and engines. Returns
+        `(pattern_name, anonymized_canonical_sql)`, or `None` for a trivial query or when anything
+        outside the allow-list (`_only_placeholders`) remains (fail closed).
         """
         try:
             ast = sqlglot.parse_one(sql, read=dialect)
@@ -222,10 +267,22 @@ class GeneralizabilityEngine:
             col.set("db", None)
             col.set("catalog", None)
 
+        # Every other identifier too: USING columns, STRUCT keys, ...
+        for ident in list(anon_ast.find_all(exp.Identifier)):
+            if not _PLACEHOLDER_RE.fullmatch(ident.name):
+                ident.replace(_ph(col_map, ident.name, "COL"))
+        for q in list(anon_ast.find_all(*QUOTED_VALUE_NODES)):
+            q.replace(exp.Literal.string("__STR_LIT__"))
         for lit in list(anon_ast.find_all(exp.Literal)):
             lit.set("this", "__STR_LIT__" if lit.is_string else "__NUM_LIT__")
+        # Comments are dropped here, rejected by _only_placeholders and omitted by sql(): belt
+        # and braces, keep all three.
+        for node in anon_ast.walk():
+            node.comments = None
 
-        return pattern_name, anon_ast.sql()
+        if not _only_placeholders(anon_ast):
+            return None
+        return pattern_name, anon_ast.sql(comments=False)
 
     def classify_and_extract_learnings(
         self,
@@ -259,7 +316,8 @@ class GeneralizabilityEngine:
         ref_cols = self._extract_referenced_columns(verified_sql, dialect)
 
         try:
-            canonical_verified = sqlglot.transpile(verified_sql, read=dialect)[0]
+            # Comments dropped: no visibility check sees a value or table inside one.
+            canonical_verified = sqlglot.transpile(verified_sql, read=dialect, comments=False)[0]
         except Exception:
             canonical_verified = verified_sql
 
@@ -289,7 +347,7 @@ class GeneralizabilityEngine:
                         schema_version_hash=schema_hash,
                     )
                 )
-            return artifacts
+            return self._with_dialect(artifacts, dialect)
 
         # 2. Analyze Self-Repair Traces (Iteration 1 failed -> Iteration k verified!)
         for failed_sql, failure_reason in failed_attempts or []:
@@ -326,7 +384,7 @@ class GeneralizabilityEngine:
                 val_delta = self._extract_literal_replacement(failed_sql, verified_sql, dialect)
                 if val_delta:
                     col_name, bad_lit, good_lit, owner_asset = val_delta
-                    if owner_asset:
+                    if owner_asset and self._ontology.visible(principal, [owner_asset]):
                         self._ontology.add_value_synonym(bad_lit, owner_asset, col_name, good_lit)
                         effective_val_matches.append(
                             ValueAliasMatch(
@@ -354,6 +412,9 @@ class GeneralizabilityEngine:
                                 f"Column `{col_name}` stores `{good_lit}` instead of `{bad_lit}`; "
                                 f"always filter `{col_name} = '{good_lit}'`."
                             ),
+                            # The verified SQL is the rule's table evidence: ref_cols misses
+                            # unqualified columns of a multi-table query.
+                            canonical_sql_ast=canonical_verified,
                             referenced_columns=ref_cols,
                             corroborating_users=[principal.user_id],
                             verified_by_execution=executed,
@@ -383,34 +444,45 @@ class GeneralizabilityEngine:
                 )
             )
 
-        # 4. Verified Parameterized Skeleton Template -> TENANT_SHARED for <10ms Tier-0 Fast-Path!
+        # 4. Parameterized template -> quarantined TENANT_CANDIDATE. "Executed" is not "correct": it is
+        # shared (and served by the Tier-0 fast path) only after a user confirms it or a second user
+        # independently reaches the same template (consensus in `ingest_artifacts`).
         if not user_correction_note and executed:
-            param_sql = self.parameterize_sql_with_slots(canonical_verified, q_skel, dialect="databricks")
+            tmpl_skel = q_skel
+            param_sql = self.parameterize_sql_with_slots(canonical_verified, tmpl_skel, dialect="databricks")
+            if not param_sql and effective_val_matches:
+                # If a profiled column value appeared in the question text but is not a literal in
+                # the SQL (e.g. a dedicated view/boolean column), fall back to date/year slots only.
+                tmpl_skel = self.extract_question_skeleton(question, value_matches=None)
+                param_sql = self.parameterize_sql_with_slots(canonical_verified, tmpl_skel, dialect="databricks")
             if param_sql:
-                tid = self._make_id("tmpl", principal.tenant_id, "shared", q_skel.skeleton)
+                tid = self._make_id("tmpl", principal.tenant_id, "shared", tmpl_skel.skeleton)
                 artifacts.append(
                     LearnedArtifact(
                         artifact_id=tid,
                         kind=ArtifactKind.VERIFIED_TEMPLATE,
-                        scope=ShareScope.TENANT_SHARED,
+                        scope=ShareScope.TENANT_CANDIDATE,
                         tenant_id=principal.tenant_id,
                         author_user_id=principal.user_id,
-                        title=f"Verified SQL template for `{q_skel.skeleton[:64]}`",
-                        trigger_skeleton=q_skel.skeleton,
+                        title=f"Verified SQL template for `{tmpl_skel.skeleton[:64]}`",
+                        trigger_skeleton=tmpl_skel.skeleton,
                         rule_instruction="Parameterized verified canonical SQL template.",
                         canonical_sql_ast=param_sql,
-                        slot_bindings=q_skel.slot_values,
+                        slot_bindings=tmpl_skel.slot_values,
                         referenced_columns=ref_cols,
                         corroborating_users=[principal.user_id],
                         verified_by_execution=executed,
-                        passed_regression_gate=True,
+                        passed_regression_gate=False,
                         schema_version_hash=schema_hash,
                     )
                 )
 
-        # 5. De-Identified Portable Analytical Playbook -> PORTABLE_PLAYBOOK (cross-tenant & cross-DB!)
+        # 5. De-identified portable playbook -> PORTABLE_PLAYBOOK, only from a guardrail-proven repair
+        # (a detected fan-out the repair removed); a query that merely ran is no evidence for other tenants.
+        repaired = any(a.kind == ArtifactKind.GRAIN_JOIN_RULE for a in artifacts)
         portable = (
-            self.deidentify_to_portable_playbook(verified_sql, dialect=dialect) if executed else None
+            self.deidentify_to_portable_playbook(verified_sql, dialect=dialect)
+            if executed and repaired else None
         )
         if portable is not None:
             pattern_name, anon_sql = portable
@@ -435,6 +507,13 @@ class GeneralizabilityEngine:
                 )
             )
 
+        return self._with_dialect(artifacts, dialect)
+
+    @staticmethod
+    def _with_dialect(artifacts: list[LearnedArtifact], dialect: str) -> list[LearnedArtifact]:
+        for a in artifacts:
+            if a.scope != ShareScope.PORTABLE_PLAYBOOK:
+                a.sql_dialect = dialect
         return artifacts
 
     def _summarize_ast_diff(self, before_sql: str, after_sql: str, dialect: str) -> str:
@@ -454,6 +533,7 @@ class GeneralizabilityEngine:
         try:
             a1 = sqlglot.parse_one(before_sql, read=dialect)
             a2 = sqlglot.parse_one(after_sql, read=dialect)
+            alias_map = self._alias_map(physical_tables(a2, dialect), dialect)  # CTE names are not tables
         except Exception:
             return None
 
@@ -465,55 +545,56 @@ class GeneralizabilityEngine:
             if c is not None and lit is not None
         }
         after_eqs = {
-            c.name.lower(): (c.name, lit.this)
+            c.name.lower(): (c, lit.this)
             for eq in a2.find_all(exp.EQ)
             for c in [eq.left if isinstance(eq.left, exp.Column) else None]
             for lit in [eq.right if isinstance(eq.right, exp.Literal) and lit_is_str(eq.right) else None]
             if c is not None and lit is not None
         }
 
-        owner_asset: str | None = None
-        short_to_fqn = {a.asset_fqn.split(".")[-1].lower(): a.asset_fqn for a in self._ontology.assets.values()}
-        for tbl in a2.find_all(exp.Table):
-            fqn = ".".join(p for p in (tbl.catalog, tbl.db, tbl.name) if p)
-            owner_asset = (
-                self._ontology.assets[fqn.lower()].asset_fqn
-                if fqn.lower() in self._ontology.assets
-                else short_to_fqn.get(tbl.name.lower())
-            )
-            if owner_asset:
-                break
-
-        for col_lower, (orig_col_name, new_val) in after_eqs.items():
+        for col_lower, (col, new_val) in after_eqs.items():
             old_val = before_eqs.get(col_lower)
             if old_val and old_val != new_val:
-                return orig_col_name, str(old_val), str(new_val), owner_asset
+                return col.name, str(old_val), str(new_val), self._column_owner(col, alias_map)
         return None
+
+    def _column_owner(self, col: exp.Column, alias_map: dict[str, str]) -> str | None:
+        """The table that stores `col`: its qualifier's table, or for an unqualified column the
+        only table read that has a column of that name. None when unknown or ambiguous (a CTE
+        or select-list alias may rename another table's column), so a value is never filed under
+        a guessed table."""
+        name = col.name.lower()
+        if col.table:
+            candidates = {alias_map.get(col.table.lower())} - {None}
+        else:
+            select = col.find_ancestor(exp.Select)
+            if select is not None and any(
+                isinstance(e, exp.Alias) and e.alias.lower() == name for e in select.expressions
+            ):
+                return None
+            candidates = set(alias_map.values())
+        owners = [
+            fqn for fqn in candidates
+            if any(c.lower() == name for c in self._ontology.assets[asset_key(fqn)].columns)
+        ]
+        return owners[0] if len(owners) == 1 else None
+
+    def _alias_map(self, tables: list[tuple[str, exp.Table]], dialect: str | None) -> dict[str, str]:
+        """alias (or table name), lower-cased -> ontology asset FQN for the tables a query reads."""
+        index = self._ontology.name_index(dialect)
+        alias_map: dict[str, str] = {}
+        for _, tbl in tables:
+            asset = index.lookup(tbl, dialect)[1]
+            if asset is not None:
+                alias_map[(tbl.alias or tbl.name).lower()] = asset.asset_fqn
+        return alias_map
 
     def _extract_referenced_columns(self, sql: str, dialect: str) -> list[str]:
         try:
             ast = sqlglot.parse_one(sql, read=dialect)
+            alias_map = self._alias_map(physical_tables(ast, dialect), dialect)
         except Exception:
             return []
-        cte_names = {
-            (c.alias_or_name or "").lower() for c in ast.find_all(exp.CTE) if c.alias_or_name
-        }
-        short_to_fqn = {
-            a.asset_fqn.split(".")[-1].lower(): a.asset_fqn for a in self._ontology.assets.values()
-        }
-        alias_map: dict[str, str] = {}
-        for tbl in ast.find_all(exp.Table):
-            if tbl.name.lower() in cte_names:
-                continue
-            fqn = ".".join(p for p in (tbl.catalog, tbl.db, tbl.name) if p)
-            resolved = (
-                self._ontology.assets[fqn.lower()].asset_fqn
-                if fqn.lower() in self._ontology.assets
-                else short_to_fqn.get(tbl.name.lower())
-            )
-            if resolved:
-                alias_map[(tbl.alias or tbl.name).lower()] = resolved
-
         single_owner = next(iter(alias_map.values())) if len(set(alias_map.values())) == 1 else None
         refs: set[str] = set()
         for col in ast.find_all(exp.Column):

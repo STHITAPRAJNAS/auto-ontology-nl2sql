@@ -6,9 +6,11 @@ from typing import Any
 
 import httpx
 import yaml
+from sqlglot.errors import ParseError, TokenError, UnsupportedError
 
 from ..models import (
     AssetTier,
+    AuthPrincipal,
     BusinessConcept,
     CanonicalMetric,
     ColumnMetadata,
@@ -17,7 +19,8 @@ from ..models import (
     OntologyCertStatus,
     PhysicalAssetNode,
 )
-from ..ontology.graph import EnterpriseOntologyGraph
+from ..ontology.ast_linter import canonical_sql, render_sql
+from ..ontology.graph import EnterpriseOntologyGraph, mandatory_filters_for, metric_shown_to
 
 
 class OsiSemanticInterchangeAdapter:
@@ -30,7 +33,22 @@ class OsiSemanticInterchangeAdapter:
     def __init__(self, ontology: EnterpriseOntologyGraph) -> None:
         self._ontology = ontology
 
-    def export_dict(self) -> dict[str, Any]:
+    def export_dict(self, principal: AuthPrincipal | None = None) -> dict[str, Any]:
+        """`principal` limits the export to the caller's tables: a term or relationship is kept
+        only if every table it touches is visible; metrics follow `metric_shown_to` and mandatory
+        filters `mandatory_filters_for` (both may hold stored values mined from history). SQL is
+        exported in sqlglot's default dialect, the form `import_dict(dialect=None)` reads back."""
+        onto = self._ontology
+        granted = (lambda fqn: onto.visible(principal, [fqn])) if principal else (lambda _fqn: True)
+        ok = lambda assets: all(granted(a) for a in assets)  # noqa: E731
+
+        def col(c: ColumnMetadata) -> dict[str, Any]:
+            d = c.model_dump()
+            fk = d.get("foreign_key_target")
+            if fk and not granted(fk.rpartition(".")[0]):
+                d["foreign_key_target"] = None  # names a hidden table's column
+            return d
+
         return {
             "schema_version": "1.0",
             "format": "osi_semantic_interchange",
@@ -41,10 +59,11 @@ class OsiSemanticInterchangeAdapter:
                     "tier": a.tier.value,
                     "description": a.description,
                     "primary_keys": a.primary_keys,
-                    "mandatory_filters": a.mandatory_filters,
-                    "columns": [c.model_dump() for c in a.columns.values()],
+                    "mandatory_filters": [render_sql(f, a.mandatory_filters_dialect, None) for f in (
+                        mandatory_filters_for(onto, a, principal) if principal is not None else a.mandatory_filters)],
+                    "columns": [col(c) for c in a.columns.values()],
                 }
-                for a in self._ontology.assets.values()
+                for a in self._ontology.assets.values() if granted(a.asset_fqn)
             ],
             "terms": [
                 {
@@ -56,7 +75,7 @@ class OsiSemanticInterchangeAdapter:
                     "mapped_columns": c.mapped_columns,
                     "cert_status": c.cert_status.value,
                 }
-                for c in self._ontology.concepts
+                for c in self._ontology.concepts if ok(c.tables())
             ],
             "metrics": [
                 {
@@ -64,13 +83,14 @@ class OsiSemanticInterchangeAdapter:
                     "display_name": m.display_name,
                     "synonyms": m.synonyms,
                     "description": m.description,
-                    "sql_expr": m.canonical_sql_expr,
+                    "sql_expr": render_sql(m.canonical_sql_expr, m.sql_dialect, None),
                     "source_assets": m.source_assets,
-                    "required_filters": m.required_filters,
+                    "required_filters": [render_sql(f, m.sql_dialect, None) for f in m.required_filters],
                     "default_grain": m.default_grain,
                     "cert_status": m.cert_status.value,
                 }
                 for m in self._ontology.metrics
+                if principal is None or metric_shown_to(onto, m, principal)
             ],
             "relationships": [
                 {
@@ -83,7 +103,7 @@ class OsiSemanticInterchangeAdapter:
                     "provenance": e.provenance,
                     "cert_status": e.cert_status.value,
                 }
-                for e in self._ontology.join_edges
+                for e in self._ontology.join_edges if ok((e.left_asset, e.right_asset))
             ],
         }
 
@@ -91,11 +111,23 @@ class OsiSemanticInterchangeAdapter:
         return yaml.safe_dump(self.export_dict(), sort_keys=False)
 
     def import_dict(
-        self, payload: dict[str, Any], default_provider_id: str = "databricks_lakehouse"
-    ) -> dict[str, int]:
+        self, payload: dict[str, Any], default_provider_id: str = "databricks_lakehouse",
+        dialect: str | None = None,
+    ) -> dict[str, Any]:
+        """`dialect`: the file's SQL dialect (None: this adapter's own export, sqlglot default).
+        Filters and metric SQL are stored as `canonical_sql`; a table or metric whose SQL does not
+        parse is skipped and listed in `skipped` (the rest still imports). A table without its
+        own `provider_id` is (re)assigned to `default_provider_id`: pass the id of the provider
+        that holds it, or a table of a provider the engine does not know is hidden and refused."""
         t_cnt = c_cnt = m_cnt = r_cnt = 0
+        skipped: list[str] = []
 
         for tbl in payload.get("tables", []):
+            try:
+                filters = [canonical_sql(f, dialect) for f in tbl.get("mandatory_filters") or []]
+            except (ParseError, TokenError, UnsupportedError) as exc:
+                skipped.append(f"table '{tbl.get('asset_fqn')}': unparseable mandatory filter ({exc})")
+                continue
             cols = {
                 c["name"]: ColumnMetadata(**c) if isinstance(c, dict) else c
                 for c in tbl.get("columns", [])
@@ -107,7 +139,8 @@ class OsiSemanticInterchangeAdapter:
                     tier=AssetTier(tbl.get("tier") or "gold"),
                     description=str(tbl.get("description") or ""),
                     primary_keys=list(tbl.get("primary_keys") or []),
-                    mandatory_filters=list(tbl.get("mandatory_filters") or []),
+                    mandatory_filters=filters,
+                    mandatory_filters_dialect=dialect,
                     columns=cols,
                 )
             )
@@ -128,15 +161,22 @@ class OsiSemanticInterchangeAdapter:
             c_cnt += 1
 
         for msr in payload.get("metrics", []):
+            try:
+                expr = canonical_sql(str(msr.get("sql_expr") or msr.get("canonical_sql_expr")), dialect)
+                req = [canonical_sql(f, dialect) for f in msr.get("required_filters") or []]
+            except (ParseError, TokenError, UnsupportedError) as exc:
+                skipped.append(f"metric '{msr.get('metric_id')}': unparseable SQL ({exc})")
+                continue
             self._ontology.upsert_metric(
                 CanonicalMetric(
                     metric_id=str(msr["metric_id"]),
                     display_name=str(msr.get("display_name") or msr["metric_id"]),
                     synonyms=list(msr.get("synonyms") or []),
                     description=str(msr.get("description") or ""),
-                    canonical_sql_expr=str(msr.get("sql_expr") or msr.get("canonical_sql_expr")),
+                    canonical_sql_expr=expr,
                     source_assets=list(msr.get("source_assets") or []),
-                    required_filters=list(msr.get("required_filters") or []),
+                    required_filters=req,
+                    sql_dialect=dialect,
                     default_grain=list(msr.get("default_grain") or []),
                     cert_status=OntologyCertStatus(msr.get("cert_status") or "certified"),
                 )
@@ -163,11 +203,13 @@ class OsiSemanticInterchangeAdapter:
             "terms_imported": c_cnt,
             "metrics_imported": m_cnt,
             "relationships_imported": r_cnt,
+            "skipped": skipped,
         }
 
     def import_yaml(
         self, yaml_text: str, default_provider_id: str = "databricks_lakehouse"
-    ) -> dict[str, int]:
+    ) -> dict[str, Any]:
+        """`import_dict` for YAML text (see its note on `default_provider_id`)."""
         doc = yaml.safe_load(yaml_text) or {}
         return self.import_dict(doc, default_provider_id=default_provider_id)
 
@@ -176,7 +218,7 @@ class OsiSemanticInterchangeAdapter:
         base_url: str = "http://localhost:3000",
         api_key: str | None = None,
         default_provider_id: str = "databricks_lakehouse",
-    ) -> dict[str, int]:
+    ) -> dict[str, Any]:
         headers = {"Accept": "application/json"}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"

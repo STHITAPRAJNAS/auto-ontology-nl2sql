@@ -6,6 +6,7 @@ import sqlite3
 
 import networkx as nx
 import pytest
+import sqlglot
 
 from adk_nl2sql import (
     AuthPrincipal,
@@ -24,8 +25,9 @@ from adk_nl2sql.models import (
     JoinEdge,
     PhysicalAssetNode,
 )
+from adk_nl2sql.ontology.ast_linter import canonical_sql
 
-P = AuthPrincipal(user_id="tester")
+P = AuthPrincipal(user_id="tester", allowed_catalogs=("*",))
 
 
 async def _induce(duck: DuckDBAdapter) -> EnterpriseOntologyGraph:
@@ -124,7 +126,8 @@ async def test_join_probe_checks_full_parent_key_set_and_escapes_quotes() -> Non
     (edge,) = onto.find_edges_between("events", "accounts")
     assert edge.provenance == "sql_join_probed"
     assert edge.cardinality == JoinCardinality.MANY_TO_ONE
-    assert await inducer._probe_sql_join_overlap("d", 'we"ird', "acct_id", "accounts", "acct_id", P)
+    assert '"we""ird"' in onto.assets  # a part holding `"` is stored quoted (`identifiers`)
+    assert await inducer._probe_sql_join_overlap("d", '"we""ird"', "acct_id", "accounts", "acct_id", P)
 
 
 @pytest.mark.asyncio
@@ -207,8 +210,11 @@ async def test_duckdb_query_connection_has_no_external_access(tmp_path) -> None:
     f = tmp_path / "x.csv"
     f.write_text("a\n1\n")
     duck = DuckDBAdapter(provider_id="d")
-    with pytest.raises(Exception, match="(?i)permission|disabled"):
-        await duck.execute_arrow(f"SELECT * FROM read_csv('{f.as_posix()}')", P)
+    sql = f"SELECT * FROM read_csv('{f.as_posix()}')"
+    with pytest.raises(PermissionError, match="NOT_ENGINE_TEXT"):  # the engine-text check
+        await duck.execute_arrow(sql, P)
+    with pytest.raises(Exception, match="(?i)permission|disabled"):  # and the connection itself
+        duck._conn.execute(sql)
 
 
 def test_find_edges_uses_fqn_and_on_clause_columns() -> None:
@@ -261,7 +267,7 @@ def test_value_synonyms_come_from_config_not_code() -> None:
 
 def test_row_filtered_principal_gets_no_sample_values() -> None:
     onto = _value_onto(value_synonyms={"emea": ["eu_mea"]})
-    restricted = AuthPrincipal(user_id="r", row_filter_attributes={"region": "NA"})
+    restricted = AuthPrincipal(user_id="r", row_filter_attributes={"region": "NA"}, allowed_catalogs=("*",))
     sub = onto.retrieve_subgraph("customers in EMEA region_code", restricted)
     assert sub.value_matches == []
     ctx = sub.format_prompt_context()
@@ -289,3 +295,20 @@ def test_personalized_pagerank_actually_runs(monkeypatch) -> None:
     sub = onto.retrieve_subgraph("orders by customers", P)
     assert calls and calls[0]["personalization"]
     assert {a.asset_fqn for a in sub.assets} == {"orders", "customers"}
+
+
+def test_canonical_sql_refuses_a_write_nested_in_an_expression() -> None:
+    import sqlglot
+
+    from adk_nl2sql.ontology.ast_linter import canonical_sql
+    for dialect in ("postgres", "duckdb"):
+        with pytest.raises(sqlglot.errors.ParseError):
+            canonical_sql("x = (WITH d AS (DELETE FROM t RETURNING 1) SELECT 1)", dialect)
+
+
+# X4: steward/imported SQL fragments are one expression, never statements.
+@pytest.mark.parametrize("bad", ["DROP TABLE x", "a > 0; DROP TABLE x", "SELECT 1", "x = 1; SELECT 2"])
+def test_canonical_sql_refuses_statements(bad: str) -> None:
+    with pytest.raises(sqlglot.errors.ParseError):
+        canonical_sql(bad, "duckdb")
+    assert canonical_sql("a > (SELECT 1)", "duckdb") == "a > (SELECT 1)"

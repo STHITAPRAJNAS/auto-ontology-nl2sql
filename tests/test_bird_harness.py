@@ -58,3 +58,22 @@ async def test_bird_sqlite_loader_and_harness_end_to_end(tmp_path: Path) -> None
     summary = await harness.evaluate(finance_items, protocol="protocol_b_self_learning")
     assert summary.total_questions == 2
     assert summary.avg_subgraph_recall_pct >= 50.0
+
+
+# Review 23 X5: Protocol B's per-database engines (and their memory pools) are closed.
+@pytest.mark.asyncio
+async def test_protocol_b_closes_its_engines(tmp_path: Path, monkeypatch) -> None:
+    from adk_nl2sql.agents.runtime import EnterpriseNL2SQLAgentEngine
+
+    closed = []
+    orig = EnterpriseNL2SQLAgentEngine.close
+
+    async def spy(self):
+        closed.append(self)
+        await orig(self)
+    monkeypatch.setattr(EnterpriseNL2SQLAgentEngine, "close", spy)
+    db_paths, items = build_bird_enterprise_dirty_suite(tmp_path)
+    picked = [next(it for it in items if it.db_id == db) for db in sorted({it.db_id for it in items})[:2]]
+    await BirdBenchmarkHarness(db_paths, model=OntologyAwareDeterministicLlm()).evaluate(
+        picked, protocol="protocol_b_self_learning")
+    assert len(closed) == 2

@@ -16,3 +16,5 @@ benchmarks/results/*
 !benchmarks/results/gemini_3way_ablation.json
 .SynologyWorkingDirectory/
 SynologyDrive/
+.super-team/
+log.txt

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from itertools import islice
 from typing import Any
 
+import sqlglot
 from google.adk.events import Event
 from google.adk.memory import BaseMemoryService
 from google.adk.memory.base_memory_service import SearchMemoryResponse
@@ -14,16 +16,20 @@ from google.adk.memory.memory_entry import MemoryEntry
 from google.adk.sessions import Session
 from google.genai import types
 
+from ..identifiers import asset_key
 from ..models import (
+    STEWARD_ROLE,
     ArtifactKind,
     AuthPrincipal,
     LearnedArtifact,
     ShareScope,
     ValueAliasMatch,
+    split_principal_key,
     utc_now_iso,
 )
-from ..ontology.graph import tokenize
-from .generalizability import GeneralizabilityEngine, QuestionSkeleton
+from ..ontology.ast_linter import parse_statements, render_sql, tables_as_run
+from ..ontology.graph import EnterpriseOntologyGraph, tokenize
+from .generalizability import QUOTED_VALUE_NODES, GeneralizabilityEngine, QuestionSkeleton
 
 MEMORY_DSN_ENV = "NL2SQL_MEMORY_DSN"
 # Matches the platform's pgvector columns (adk-memory-platform docs/sql/001_*.sql).
@@ -31,7 +37,96 @@ EMBEDDING_DIM = 1536
 TENANT_ADMIN_ROLES = frozenset({"tenant_admin", "admin"})
 PLATFORM_ADMIN_ROLE = "platform_admin"
 # Roles whose single "wrong" vote retires a template (others need a second distinct user).
-FEEDBACK_AUTHORITY_ROLES = {"data_steward", "tenant_admin", "admin", PLATFORM_ADMIN_ROLE}
+FEEDBACK_AUTHORITY_ROLES = {STEWARD_ROLE, "tenant_admin", "admin", PLATFORM_ADMIN_ROLE}
+
+
+def parse_sql(sql: str, dialect: str | None) -> sqlglot.exp.Expression | None:
+    try:
+        return sqlglot.parse_one(sql, read=dialect)
+    except (sqlglot.errors.ParseError, sqlglot.errors.TokenError):
+        return None
+
+
+def _parse_first(sql: str, dialect: str | None) -> sqlglot.exp.Expression | None:
+    # The linter's parse (backtick fallback): a learning parses wherever its SQL linted.
+    try:
+        return parse_statements(sql, dialect)[0]
+    except Exception:
+        return None
+
+
+def carries_stored_values(tree: sqlglot.exp.Expression) -> bool:
+    """The one "carries stored values" test on someone else's parsed SQL (learnings, Tier-0,
+    benchmarks, harvested candidates): any quoted value literal. Parsed in the SQL's dialect, so
+    a Databricks double-quoted string counts and a quote inside a comment does not. A quoted slot
+    placeholder ('__SLOT_REGION_1__') counts too, which fails closed. Numbers do not count
+    (known limit: hiding every SQL with a number would hide nearly all SQL)."""
+    return any(isinstance(n, QUOTED_VALUE_NODES) or (isinstance(n, sqlglot.exp.Literal) and n.is_string)
+               for n in tree.walk())
+
+
+def normalize_tree(parsed: sqlglot.exp.Expression) -> str:
+    """The one SQL normalizer (templates, trusted matching, benchmark dedup): AST round-trip with
+    case-folded identifiers."""
+    return parsed.sql(normalize=True)
+
+
+def normalized_sql(sql: str, dialect: str | None) -> str | None:
+    parsed = parse_sql(sql, dialect)
+    return None if parsed is None else normalize_tree(parsed)
+
+
+def _table_names(parsed: sqlglot.exp.Expression) -> frozenset[str]:
+    # Cheap template-match pre-check only (CTE names included); never an access rule; use
+    # shows_only_visible_tables / physical_tables for visibility.
+    return frozenset(t.name.lower() for t in parsed.find_all(sqlglot.exp.Table))
+
+
+def shows_only_visible_tables(onto: EnterpriseOntologyGraph, art: LearnedArtifact, principal: AuthPrincipal) -> bool:
+    """True when the learning names at least one table, and every table its SQL reads (linter
+    RBAC rule: the name as written) and every table of its referenced columns is visible to
+    `principal`, so it may be shown, each table under its own provider's name rules (`onto`). A learning with no table evidence fails closed; a `*`
+    principal skips the table check (row-filtered ones still get no stored values). Another
+    user's learning that carries stored values (a value mapping, slot values, or
+    `carries_stored_values` SQL in either parse) is hidden from row-filtered callers
+    (`AuthPrincipal.can_see`). Portable playbooks are exempt: their SQL is rebuilt from
+    placeholders only (`deidentify_to_portable_playbook`)."""
+    if art.scope == ShareScope.PORTABLE_PLAYBOOK:
+        return True
+    if "*" in principal.allowed_catalogs and not principal.row_filter_attributes:
+        return True
+    own = art.tenant_id == principal.tenant_id and art.author_user_id == principal.user_id
+    filtered_other = not own and bool(principal.row_filter_attributes)
+    if filtered_other and (art.kind == ArtifactKind.VALUE_MAPPING or art.slot_bindings):
+        # Not a speed-up: the ONLY rule hiding these from row-filtered callers. A value mapping or
+        # slot binding holds its values outside the SQL, which may itself be plain. Keep it.
+        return False
+    parsed = native = None
+    if art.canonical_sql_ast:
+        # Canonical SQL is dialect-neutral text, but its CTE rules are those of the dialect it was
+        # checked in (None, the strictest, when unknown). Raw fallback text needs that dialect.
+        parsed = _parse_first(art.canonical_sql_ast, None)
+        if art.sql_dialect and (parsed is None or filtered_other):
+            native = _parse_first(art.canonical_sql_ast, art.sql_dialect)
+        parsed = parsed or native
+        if parsed is None or (not own and any(n.comments for n in parsed.walk())):
+            return False  # a comment (raw fallback text) may hold a value or table no check sees
+    # Values in either parse: raw (untranspiled) fallback text may show its values only in its
+    # own dialect ($$x$$), and a failed own-dialect parse fails closed.
+    values = filtered_other and parsed is not None and (
+        carries_stored_values(parsed)
+        or (bool(art.sql_dialect) and (native is None or carries_stored_values(native))))
+    if "*" in principal.allowed_catalogs:
+        return principal.can_see((), values=values)
+    tables = [ref.rpartition(".")[0] for ref in art.referenced_columns]
+    read = []
+    if parsed is not None:
+        try:
+            read = tables_as_run(parsed, art.sql_dialect)
+        except Exception:
+            return False
+    return (bool(tables or read) and onto.sql_tables_visible(principal, read, art.sql_dialect)
+            and onto.visible(principal, tables, values=values))
 
 
 def _import_platform() -> Any:
@@ -56,6 +151,16 @@ def default_embedding_adapter(dim: int = EMBEDDING_DIM) -> Any:
     except ImportError:
         return ams.DeterministicHashEmbeddingAdapter(dim=dim)
     return ams.LocalSentenceTransformerEmbeddingAdapter(target_dim=dim)
+
+
+def _key_principal(key: str) -> AuthPrincipal | None:
+    """The ADK user key (`AuthPrincipal.key`, or a legacy/bare id) as a principal with no table
+    grants and no roles (the caller's real grants are unknown here). None when ambiguous."""
+    parts = split_principal_key(key)
+    if parts is None:
+        return None
+    tenant, uid = parts
+    return AuthPrincipal(user_id=uid, allowed_catalogs=(), **({"tenant_id": tenant} if tenant is not None else {}))
 
 
 class PlaybookArtifactStore:
@@ -158,8 +263,13 @@ class SharedLearningMemoryService(BaseMemoryService):
         self._hydrated = artifact_store is None
 
         self._artifacts: dict[str, LearnedArtifact] = {}
-        # (tenant_id, trigger_skeleton) -> artifact_id of the active shared template
-        self._template_index: dict[tuple[str, str], str] = {}
+        # tenant_id -> {trigger_skeleton -> artifact_id} of the active shared templates
+        self._template_index: dict[str, dict[str, str]] = {}
+        # artifact_id -> (sql key, table names, SQL bound with its own slots, normalized); see
+        # _template_match_info. Lets find_trusted_template skip a parse per template.
+        self._template_sql_cache: dict[
+            str, tuple[tuple[Any, ...], frozenset[str] | None, str | None]
+        ] = {}
         # (tenant_id, user_id) -> active PRIVATE_USER artifact ids
         self._private_index: dict[tuple[str, str], set[str]] = {}
         # Raw ADK conversational events store for standard ADK BaseMemoryService compliance
@@ -257,17 +367,40 @@ class SharedLearningMemoryService(BaseMemoryService):
 
     def _reindex(self, art: LearnedArtifact) -> None:
         active = art.invalidated_at is None
-        key = (art.tenant_id, art.trigger_skeleton)
         if art.kind == ArtifactKind.VERIFIED_TEMPLATE:
+            tenant_templates = self._template_index.setdefault(art.tenant_id, {})
             if active and art.scope == ShareScope.TENANT_SHARED:
-                self._template_index[key] = art.artifact_id
-            elif self._template_index.get(key) == art.artifact_id:
-                del self._template_index[key]
+                displaced = tenant_templates.get(art.trigger_skeleton)
+                if displaced and displaced != art.artifact_id:  # a takeover: old owner's cache is dead
+                    self._template_sql_cache.pop(displaced, None)
+                tenant_templates[art.trigger_skeleton] = art.artifact_id
+                self._template_match_info(art)
+            elif tenant_templates.get(art.trigger_skeleton) == art.artifact_id:
+                del tenant_templates[art.trigger_skeleton]
+                self._template_sql_cache.pop(art.artifact_id, None)
         private = self._private_index.setdefault((art.tenant_id, art.author_user_id), set())
         if active and art.scope == ShareScope.PRIVATE_USER:
             private.add(art.artifact_id)
         else:
             private.discard(art.artifact_id)
+
+    def _template_match_info(
+        self, art: LearnedArtifact
+    ) -> tuple[frozenset[str] | None, str | None]:
+        """(table names, normalized SQL bound with the template's own slots), recomputed only
+        when the template's SQL or slot bindings change."""
+        key = (art.canonical_sql_ast, art.trigger_skeleton, tuple(sorted(art.slot_bindings.items())))
+        cached = self._template_sql_cache.get(art.artifact_id)
+        if cached is None or cached[0] != key:
+            sql = art.canonical_sql_ast
+            raw = parse_sql(sql, None) if sql else None
+            # Slot binding swaps literals only, so the table set holds for every binding.
+            tables = None if raw is None else _table_names(raw)
+            own = QuestionSkeleton(art.trigger_skeleton, dict(art.slot_bindings))
+            bound = self._gen.bind_template_slots(sql, own) if sql and raw else None
+            cached = (key, tables, normalized_sql(bound, None) if bound else None)
+            self._template_sql_cache[art.artifact_id] = cached
+        return cached[1], cached[2]
 
     async def save_artifact(self, art: LearnedArtifact) -> None:
         """Re-indexes a (possibly mutated) artifact and writes it through to the store."""
@@ -307,6 +440,7 @@ class SharedLearningMemoryService(BaseMemoryService):
         an artifact's own `corroborating_users` list is not trusted. Callers must set the
         author from an authenticated principal. A shared template's SQL is only replaced
         (and un-invalidated) when `may_replace_shared` is set (a steward) or it was retired.
+        A steward's (`may_replace_shared`) verified template is shared and trusted at once.
         """
         await self._ensure_hydrated()
         promoted_or_shared: list[LearnedArtifact] = []
@@ -324,32 +458,49 @@ class SharedLearningMemoryService(BaseMemoryService):
                 target = existing
                 if incoming.author_user_id not in target.corroborating_users:
                     target.corroborating_users.append(incoming.author_user_id)
+                # A steward re-teaching a retired template's exact SQL revives it like new SQL.
                 newer_verified_sql = (
                     incoming.verified_by_execution
                     and incoming.canonical_sql_ast
-                    and incoming.canonical_sql_ast != target.canonical_sql_ast
+                    and (incoming.canonical_sql_ast != target.canonical_sql_ast
+                         or (may_replace_shared and target.invalidated_at))
                 )
                 shared = target.scope in (ShareScope.TENANT_SHARED, ShareScope.PORTABLE_PLAYBOOK)
                 if (target.kind == ArtifactKind.VERIFIED_TEMPLATE and newer_verified_sql
                         and (may_replace_shared or not shared or target.invalidated_at)):
-                    # A newer verified SQL supersedes the old template; its track record restarts.
+                    # A newer verified SQL supersedes the old template; its track record restarts,
+                    # and so does consensus: only users who produced this SQL corroborate it.
+                    target.corroborating_users = [incoming.author_user_id]
                     target.canonical_sql_ast = incoming.canonical_sql_ast
+                    target.sql_dialect = incoming.sql_dialect  # visibility judges the SQL in its own dialect
                     target.slot_bindings = dict(incoming.slot_bindings)
                     target.referenced_columns = list(incoming.referenced_columns)
                     target.schema_version_hash = incoming.schema_version_hash
                     target.alpha_hits = incoming.alpha_hits
                     target.beta_misses = 0
                     target.invalidated_at = None
+                    target.feedback_by = []  # earlier votes were on the old SQL
+                    # Trust belongs to whoever supplied the SQL stored now: a non-steward's SQL
+                    # goes back through consensus like any new candidate.
+                    target.passed_regression_gate = may_replace_shared
+                    if not may_replace_shared and target.scope == ShareScope.TENANT_SHARED:
+                        target.scope = ShareScope.TENANT_CANDIDATE
                 else:
                     target.alpha_hits += 1
                 if incoming.verified_by_execution:
                     target.verified_by_execution = True
 
-            if (
-                target.scope == ShareScope.TENANT_CANDIDATE
-                and len(target.corroborating_users) >= self._consensus_threshold
+            # A steward's template is shared and trusted at any scope (also one an analyst
+            # self-confirmed); other candidates need consensus.
+            steward_template = (may_replace_shared and target.kind == ArtifactKind.VERIFIED_TEMPLATE
+                                and target.scope != ShareScope.PORTABLE_PLAYBOOK)
+            consensus = (target.scope == ShareScope.TENANT_CANDIDATE
+                         and len(target.corroborating_users) >= self._consensus_threshold)
+            if (steward_template or consensus) and not (
+                target.scope == ShareScope.TENANT_SHARED and target.passed_regression_gate
             ):
                 target.scope = ShareScope.TENANT_SHARED
+                target.passed_regression_gate = True
                 promoted_or_shared.append(target)
 
             await self.save_artifact(target)
@@ -372,7 +523,8 @@ class SharedLearningMemoryService(BaseMemoryService):
         """
         await self._ensure_hydrated()
         art = self._artifacts.get(artifact_id)
-        if art is None or not self._visible(art, principal):
+        # Same rule as list_visible: a learning over tables the caller cannot see reads as missing.
+        if art is None or not self._visible(art, principal) or not shows_only_visible_tables(self._gen._ontology, art, principal):
             return None
         # Playbooks are shared across tenants: one tenant's users may not demote them.
         if (
@@ -381,12 +533,21 @@ class SharedLearningMemoryService(BaseMemoryService):
             and PLATFORM_ADMIN_ROLE not in principal.roles
         ):
             raise PermissionError("only a platform admin can mark a portable playbook wrong")
-        voter = f"{principal.tenant_id}:{principal.user_id}"
-        if voter in art.feedback_by:
+        # A legacy "tenant:user" vote also counts as this caller's (fails closed if ambiguous).
+        legacy = f"{principal.tenant_id}:{principal.user_id}"
+        if principal.key in art.feedback_by or legacy in art.feedback_by:
             return art  # one vote per user, so one user can't retire a shared template alone
-        art.feedback_by.append(voter)
-        if correct:
+        art.feedback_by.append(principal.key)
+        if correct and art.scope == ShareScope.TENANT_CANDIDATE and art.invalidated_at is None:
+            # A user confirmed the answer: the correctness signal a candidate waits for. The
+            # confirmation shares it; only a steward's confirmation makes it trusted SQL.
+            art.scope = ShareScope.TENANT_SHARED
+            art.passed_regression_gate = STEWARD_ROLE in principal.roles
+        elif correct:
             art.alpha_hits += 1
+            if (STEWARD_ROLE in principal.roles and art.scope == ShareScope.TENANT_SHARED
+                    and art.kind == ArtifactKind.VERIFIED_TEMPLATE):
+                art.passed_regression_gate = True  # a steward approved this shared SQL
         else:
             art.beta_misses += 1
             authority = bool(set(principal.roles) & FEEDBACK_AUTHORITY_ROLES)
@@ -400,13 +561,16 @@ class SharedLearningMemoryService(BaseMemoryService):
         return art
 
     def list_visible(self, principal: AuthPrincipal) -> list[LearnedArtifact]:
-        """Artifacts this caller may see (same rule as retrieval and feedback)."""
-        return [a for a in self._artifacts.values() if self._visible(a, principal)]
+        """Artifacts this caller may see (same rule as retrieval and feedback), minus those whose
+        SQL reads tables the caller cannot see."""
+        return [a for a in self._artifacts.values()
+                if self._visible(a, principal) and shows_only_visible_tables(self._gen._ontology, a, principal)]
 
     async def delete_artifact(self, artifact_id: str, principal: AuthPrincipal) -> bool:
         """
         Deletes an artifact. Only its author (same tenant) or a tenant admin may delete;
-        portable playbooks only by a platform admin. Raises `PermissionError` otherwise.
+        portable playbooks only by a platform admin. Returns False when it does not exist or the
+        caller cannot see it; raises `PermissionError` when it is visible but not deletable.
         """
         await self._ensure_hydrated()
         art = self._artifacts.get(artifact_id)
@@ -419,6 +583,10 @@ class SharedLearningMemoryService(BaseMemoryService):
             allowed = art.tenant_id == principal.tenant_id and (
                 art.author_user_id == principal.user_id or bool(roles & TENANT_ADMIN_ROLES)
             )
+        # As in record_feedback, a learning the caller cannot see reads as missing (no existence
+        # oracle); admins may still delete tenant learnings they are not shown, over visible tables.
+        if not shows_only_visible_tables(self._gen._ontology, art, principal) or not (allowed or self._visible(art, principal)):
+            return False
         if not allowed:
             raise PermissionError(f"{principal.user_id} may not delete artifact {artifact_id}")
         del self._artifacts[artifact_id]
@@ -448,10 +616,14 @@ class SharedLearningMemoryService(BaseMemoryService):
             if set(tokenize(self._artifacts[pid].trigger_skeleton)) & q_tokens:
                 return None
 
+        tenant_templates = self._template_index.get(principal.tenant_id, {})
         q_skel: QuestionSkeleton = self._gen.extract_question_skeleton(
             question, value_matches=value_matches
         )
-        aid = self._template_index.get((principal.tenant_id, q_skel.skeleton))
+        aid = tenant_templates.get(q_skel.skeleton)
+        if not aid and value_matches:
+            q_skel = self._gen.extract_question_skeleton(question, value_matches=None)
+            aid = tenant_templates.get(q_skel.skeleton)
         if not aid:
             return None
         art = self._artifacts.get(aid)
@@ -461,6 +633,8 @@ class SharedLearningMemoryService(BaseMemoryService):
             or art.schema_version_hash != current_schema_hash
             or art.reliability < min_reliability
             or not art.canonical_sql_ast
+            # Same rule as listing and retrieval: no stored values to row-filtered callers.
+            or not shows_only_visible_tables(self._gen._ontology, art, principal)
         ):
             return None
 
@@ -469,21 +643,63 @@ class SharedLearningMemoryService(BaseMemoryService):
             return None
         return art, bound_sql
 
+    def find_trusted_template(
+        self,
+        sql: str,
+        dialect: str,
+        principal: AuthPrincipal,
+        question: str,
+        value_matches: list[ValueAliasMatch] | None = None,
+        current_schema_hash: str | None = None,
+    ) -> LearnedArtifact | None:
+        """Active TENANT_SHARED, regression-gated template of the caller's tenant whose SQL is the
+        same query as `sql` (normalized AST). Slots are bound with the template's own taught values
+        and with this question's values, so 'revenue in 2025' matches a template taught for 2024."""
+        parsed = parse_sql(sql, dialect)
+        if parsed is None:
+            return None
+        target = normalize_tree(parsed)
+        target_tables = _table_names(parsed)
+        q_skel = self._gen.extract_question_skeleton(question, value_matches=value_matches)
+        # _template_index holds only active TENANT_SHARED templates; same tenant == visible.
+        for aid in self._template_index.get(principal.tenant_id, {}).values():
+            art = self._artifacts.get(aid)
+            if (
+                art is None
+                or not art.passed_regression_gate
+                or art.invalidated_at is not None
+                or not art.canonical_sql_ast
+                or art.schema_version_hash != current_schema_hash
+            ):
+                continue
+            tables, own_bound = self._template_match_info(art)
+            if tables is not None and tables != target_tables:
+                continue  # different tables cannot be the same query; skip the parse
+            if own_bound == target:
+                return art
+            bound = self._gen.bind_template_slots(art.canonical_sql_ast, q_skel)
+            # Template SQL is in sqlglot's default dialect (transpiled with no `write`).
+            if bound and normalized_sql(bound, None) == target:
+                return art
+        return None
+
     def retrieve_applicable_learnings(
         self,
         question: str,
         principal: AuthPrincipal,
         subgraph_assets: Sequence[str] | None = None,
         top_k: int = 6,
+        dialect: str | None = None,
     ) -> list[LearnedArtifact]:
         """
-        Retrieves active learnings visible to `principal`:
+        Retrieves active learnings visible to `principal`; SQL exemplars are written in `dialect`
+        (the agent's target; stored SQL is sqlglot default, where `"x"` is a Spark string):
           1. Caller's own `PRIVATE_USER` rules
           2. Tenant-wide `TENANT_SHARED` verified grain/value/metric rules
           3. Global de-identified `PORTABLE_PLAYBOOK` analytical patterns
         """
         q_tokens = set(tokenize(question))
-        asset_set = {a.lower() for a in (subgraph_assets or [])}
+        asset_set = {asset_key(a) for a in (subgraph_assets or [])}
 
         scored: list[tuple[float, LearnedArtifact]] = []
         template_exemplars: list[tuple[float, LearnedArtifact]] = []
@@ -497,19 +713,20 @@ class SharedLearningMemoryService(BaseMemoryService):
 
             col_asset_overlap = 0
             for ref in art.referenced_columns:
-                ref_asset = ".".join(ref.split(".")[:-1]).lower()
+                ref_asset = asset_key(ref.rsplit(".", 1)[0])
                 if ref_asset in asset_set:
                     col_asset_overlap += 1
 
             # Surface top structurally similar VERIFIED_TEMPLATEs as DAIL-SQL few-shot exemplars!
             if art.kind == ArtifactKind.VERIFIED_TEMPLATE:
-                if art.canonical_sql_ast and token_overlap >= 2 and col_asset_overlap >= 1:
+                if (art.canonical_sql_ast and col_asset_overlap >= 1 and token_overlap >= 2
+                        and token_overlap >= 0.5 * len(q_tokens)):
                     ex_score = (1.5 * token_overlap + 1.5 * col_asset_overlap) * art.reliability
                     exemplar_copy = art.model_copy(
                         update={
                             "rule_instruction": (
                                 f"Verified SQL exemplar for `{art.trigger_skeleton}`: "
-                                f"`{art.canonical_sql_ast}`"
+                                f"`{render_sql(art.canonical_sql_ast, None, dialect)}`"
                             )
                         }
                     )
@@ -532,8 +749,13 @@ class SharedLearningMemoryService(BaseMemoryService):
 
         scored.sort(key=lambda pair: pair[0], reverse=True)
         template_exemplars.sort(key=lambda pair: pair[0], reverse=True)
-        selected = [art for _, art in scored[: max(1, top_k - 2)]]
-        selected.extend(art for _, art in template_exemplars[:2])
+
+        # Checked only for the best-scored learnings: a learning's SQL reaches the prompt, so it
+        # must not read tables the caller cannot see.
+        def visible(ranked: list[tuple[float, LearnedArtifact]]) -> Iterator[LearnedArtifact]:
+            return (a for _, a in ranked if shows_only_visible_tables(self._gen._ontology, a, principal))
+        selected = list(islice(visible(scored), max(1, top_k - 2)))
+        selected.extend(islice(visible(template_exemplars), 2))
         return selected[:top_k]
 
     def all_artifacts(self, include_invalidated: bool = False) -> list[LearnedArtifact]:
@@ -602,11 +824,11 @@ class SharedLearningMemoryService(BaseMemoryService):
         query: str,
     ) -> SearchMemoryResponse:
         await self._ensure_hydrated()
-        # The assistant keys ADK users as "tenant:user" so memory stays tenant-scoped.
-        tenant, _, uid = user_id.rpartition(":")
-        principal = (
-            AuthPrincipal(user_id=uid, tenant_id=tenant) if tenant else AuthPrincipal(user_id=user_id)
-        )
+        # ADK users are keyed by `AuthPrincipal.key` so memory stays tenant-scoped. Entries are
+        # projected by hand (no voters or corroborators); see `_learning_view` for that rule.
+        principal = _key_principal(user_id)
+        if principal is None:
+            return SearchMemoryResponse(memories=[])  # ambiguous legacy key: fail closed
         learned = self.retrieve_applicable_learnings(query, principal)
         memories: list[MemoryEntry] = [
             MemoryEntry(
@@ -650,10 +872,11 @@ class SharedLearningMemoryService(BaseMemoryService):
         user_id: str,
         memory_id: str,
     ) -> None:
-        if memory_id in self._artifacts:
-            # ADK passes a bare user_id: treated as a default-tenant principal (no admin roles),
-            # so only the artifact's own author can delete through this path.
-            await self.delete_artifact(memory_id, AuthPrincipal(user_id=user_id))
+        principal = _key_principal(user_id)
+        if memory_id in self._artifacts and principal is not None:
+            # Dormant ADK path: no grants or admin roles, so it can only delete the caller's own
+            # learnings that name no table; otherwise it fails closed.
+            await self.delete_artifact(memory_id, principal)
         self._raw_entries = [
             (a, u, e)
             for (a, u, e) in self._raw_entries

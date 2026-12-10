@@ -852,9 +852,8 @@ engine = EnterpriseNL2SQLAgentEngine(
         <h2>4. FastAPI Microservice &amp; CLI Reference</h2>
         <div class="code-box">
           <button class="copy-btn" onclick="copyCode(this)">Copy</button>
-          <pre># Run self-contained CLI demo or launch FastAPI server on port 8090
-adk-nl2sql demo
-adk-nl2sql serve --host 127.0.0.1 --port 8090</pre>
+          <pre># Launch the REST API on port 8090 over a SQLite file (or --postgres-dsn DSN)
+adk-nl2sql serve --sqlite data.sqlite --api-keys-file keys.json --host 127.0.0.1 --port 8090</pre>
         </div>
         <div class="table-wrap" style="margin-top:12px;">
           <table>
@@ -882,24 +881,9 @@ adk-nl2sql serve --host 127.0.0.1 --port 8090</pre>
                 <td>Ingests explicit SQL edits or domain feedback through <code class="inline">GeneralizabilityEngine</code> with automatic PII isolation &amp; consensus tracking.</td>
               </tr>
               <tr>
-                <td><code class="inline">/v1/ontology/summary</code></td>
-                <td><span class="pill pill-green">GET</span></td>
-                <td>Inspects live <code class="inline">PhysicalAssetNode</code>s, <code class="inline">JoinEdge</code> cardinalities/certifications, and <code class="inline">CanonicalMetric</code> definitions.</td>
-              </tr>
-              <tr>
                 <td><code class="inline">/v1/ontology/osi</code></td>
                 <td><span class="pill pill-green">GET</span></td>
                 <td>Exports the ontology in Open Semantic Interchange (<code class="inline">OsiSemanticInterchangeAdapter</code>) JSON structure.</td>
-              </tr>
-              <tr>
-                <td><code class="inline">/v1/memory/shared</code></td>
-                <td><span class="pill pill-green">GET</span></td>
-                <td>Lists active non-private (<code class="inline">TENANT_SHARED</code> &amp; <code class="inline">PORTABLE_PLAYBOOK</code>) artifacts visible to a tenant.</td>
-              </tr>
-              <tr>
-                <td><code class="inline">/v1/flywheel/datasets</code></td>
-                <td><span class="pill pill-green">GET</span></td>
-                <td>Reports harvested zero-label DPO SQL preference pairs and Contrastive Retriever hard-negative pair counts.</td>
               </tr>
             </tbody>
           </table>
@@ -915,7 +899,7 @@ adk-nl2sql serve --host 127.0.0.1 --port 8090</pre>
         badge: "ADK FunctionNode • ~2.5 ms • 0 LLM Calls",
         desc: "Entry point of `enterprise_nl2sql_workflow`. Executes sub-3ms Personalized PageRank + Steiner join-tree ontology pruning and checks the O(1) Tier-0 Verified Skeleton Template Cache.",
         bullets: [
-          "Enforces `principal.can_access_asset(fqn)` before any metadata touches session state.",
+          "Enforces `ontology.visible(principal, fqns)` (each table under its provider's name rules) before any metadata touches session state.",
           "Tier-0 Hit (`route='tier0_hit'`): Binds typed date/entity slots into a verified canonical SQL template, transpiles to target dialect, runs `DeterministicSqlAstLinter`, executes OBO Arrow query, and finishes in ~22 ms with ZERO LLM calls.",
           "Tier-0 Miss (`route='synthesize'`): Populates `subgraph_prompt`, `dialect_prompt`, and scope-filtered `PRIVATE_USER` + `TENANT_SHARED` + `PORTABLE_PLAYBOOK` rules."
         ]

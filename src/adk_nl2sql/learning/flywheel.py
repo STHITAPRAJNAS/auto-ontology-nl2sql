@@ -9,7 +9,10 @@ import sqlglot
 import sqlglot.expressions as exp
 
 from ..adapters.base import ProviderRegistry
+from ..adapters.federated import FederatedQueryExecutor
+from ..identifiers import asset_key, to_table
 from ..models import (
+    SYSTEM_PRINCIPAL,
     ArtifactKind,
     AuthPrincipal,
     OntologyCertStatus,
@@ -165,12 +168,10 @@ class SleepTimeFlywheel:
                 cand.passed_regression_gate = True
                 report.promoted_ids.append(cand.artifact_id)
                 # Upgrade DRAFT concepts mapped to corroborated assets -> VERIFIED!
-                touched_assets = {
-                    ".".join(rc.split(".")[:-1]).lower() for rc in cand.referenced_columns
-                }
+                touched_assets = {asset_key(rc.rpartition(".")[0]) for rc in cand.referenced_columns}
                 for concept in self._ontology.concepts:
                     if concept.cert_status == OntologyCertStatus.DRAFT and any(
-                        ma.lower() in touched_assets for ma in concept.mapped_assets
+                        asset_key(ma) in touched_assets for ma in concept.mapped_assets
                     ):
                         concept.cert_status = OntologyCertStatus.VERIFIED
             else:
@@ -206,7 +207,8 @@ class SleepTimeFlywheel:
             self._ontology.remove_column(asset_fqn, old_column)
 
         new_hash = self._ontology.schema_version_hash()
-        adapter = self._registry.resolve_for_asset(asset_fqn)
+        fed = FederatedQueryExecutor(self._registry, self._ontology)
+        adapter = fed.route(to_table(asset_fqn), None)[1]  # its owner, as execution routes it
 
         for art in self._memory.all_artifacts():
             refs_lower = [r.lower() for r in art.referenced_columns]
@@ -228,8 +230,10 @@ class SleepTimeFlywheel:
 
                 # Verify healed SQL compiles (if non-parameterized) or parses cleanly
                 if "__SLOT_" not in healed_sql:
+                    # Pinned as execution pins it: the gate runs only exact stored names.
+                    pinned, _ = fed.pin_sql(healed_sql, adapter.capabilities.sqlglot_dialect)
                     diag = await adapter.dry_run_and_estimate_cost(
-                        healed_sql, AuthPrincipal(user_id="system")
+                        adapter.engine_sql(pinned), SYSTEM_PRINCIPAL
                     )
                     if not diag.valid:
                         art.invalidated_at = utc_now_iso()
@@ -260,6 +264,7 @@ class SleepTimeFlywheel:
         old = old_column.lower()
         short_to_asset = {fqn.split(".")[-1].lower(): a for fqn, a in self._ontology.assets.items()}
         ast = sqlglot.parse_one(sql)
+        # Not an access rule; access checks must use ast_linter.physical_tables.
         cte_names = {c.alias_or_name.lower() for c in ast.find_all(exp.CTE) if c.alias_or_name}
 
         def _has_old(table: str) -> bool:

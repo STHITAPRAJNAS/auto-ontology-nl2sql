@@ -128,7 +128,7 @@ Stored knowledge is kept in a neutral SQL form and translated to each platform's
 
 ## 7. What has actually been tested — an honest summary
 
-**Automated tests:** 10 test suites pass, covering the adapters, cross-platform joins, the map builder, the safety checker, memory sharing and privacy rules, schema-drift repair, and the full agent end to end. These run offline with a scripted stand-in for the AI.
+**Automated tests:** the test suites pass, covering the adapters, cross-platform joins, the map builder, the safety checker, memory sharing and privacy rules, schema-drift repair, and the full agent end to end. These run offline with a scripted stand-in for the AI.
 
 **Live AI test (real Gemini, `gemini-flash-lite-latest`):** 10 tricky questions over three small databases (two purpose-built "messy" databases and the public Chinook music-store database). The same model was used in all three setups:
 

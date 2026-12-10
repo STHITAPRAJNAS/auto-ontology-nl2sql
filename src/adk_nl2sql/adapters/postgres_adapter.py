@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import pyarrow as pa
-import sqlglot
 
+from ..identifiers import Defaults, engine_fqn, split_name
 from ..models import (
     AuthPrincipal,
     CanonicalMetric,
@@ -76,6 +78,32 @@ class PostgresRlsAdapter(DataPlatformPort):
     def capabilities(self) -> ProviderCapabilities:
         return self._capabilities
 
+    @property
+    def local_backing(self) -> DataPlatformPort | None:
+        return self._local_backing
+
+    def default_qualifiers(self) -> Defaults | None:
+        """The DSN connection's current database and schema (asked once; the backing's in local
+        mode); None if it cannot be asked."""
+        if self._local_backing is not None:
+            return self._local_backing.default_qualifiers()
+        if not hasattr(self, "_defaults"):
+            async def ask() -> Defaults:
+                conn = await asyncpg.connect(self._dsn, timeout=10)
+                try:
+                    row = await conn.fetchrow("SELECT current_database(), current_schema()")
+                    return tuple(None if p is None else engine_fqn([p], "postgres") for p in row)
+                finally:
+                    await conn.close()
+            import asyncpg  # type: ignore[import-untyped]
+
+            try:  # sync callers (the name match) may run inside an event loop: ask from a thread
+                with ThreadPoolExecutor(1) as pool:
+                    self._defaults = pool.submit(asyncio.run, ask()).result() if self._dsn else None
+            except Exception:
+                self._defaults = None
+        return self._defaults
+
     async def _connect(self) -> Any:
         if not self._dsn:
             raise RuntimeError("PostgresRlsAdapter requires dsn or local_backing.")
@@ -132,7 +160,7 @@ class PostgresRlsAdapter(DataPlatformPort):
                 if r["contype"] == "p":
                     pks[key] = list(r["cols"])
                 elif len(r["cols"]) == 1 and len(r["ref_cols"]) == 1:
-                    ref = f"{r['ref_schema']}.{r['ref_table']}.{r['ref_cols'][0]}"
+                    ref = f"{engine_fqn((r['ref_schema'], r['ref_table']), 'postgres')}.{r['ref_cols'][0]}"
                     fks.setdefault(key, {})[r["cols"][0]] = ref
 
             results: list[TableMetadata] = []
@@ -157,7 +185,7 @@ class PostgresRlsAdapter(DataPlatformPort):
                 results.append(
                     TableMetadata(
                         provider_id=self.provider_id,
-                        asset_fqn=f"{schema_name}.{table_name}",
+                        asset_fqn=engine_fqn((schema_name, table_name), "postgres"),
                         asset_type="view" if "VIEW" in t["table_type"].upper() else "table",
                         columns=[
                             ColumnMetadata(
@@ -193,8 +221,9 @@ class PostgresRlsAdapter(DataPlatformPort):
         if self._local_backing is not None:
             return await self._local_backing.profile_columns(asset_fqn, columns)
 
-        schema_name, _, table_name = asset_fqn.rpartition(".")
-        schema_name = schema_name or self._schemas[0]
+        # The harvested name: a quoted part keeps its case (`engine_fqn`).
+        *schema, table_name = [t for t, _ in split_name(asset_fqn)]
+        schema_name = schema[-1] if schema else self._schemas[0]
         qtbl = f"{quote_ident(schema_name)}.{quote_ident(table_name)}"
         target = {c.lower() for c in columns} if columns else None
         conn = await self._connect()
@@ -254,7 +283,7 @@ class PostgresRlsAdapter(DataPlatformPort):
     ) -> tuple[SyncReport, list[CanonicalMetric]]:
         exported: dict[str, str] = {}
         for m in metrics:
-            pg_expr = self.transpile_sql(f"SELECT {m.canonical_sql_expr}", source_dialect=None)
+            pg_expr = self.transpile_sql(f"SELECT {m.canonical_sql_expr}", source_dialect=m.sql_dialect)
             exported[m.metric_id] = f"-- PostgreSQL Semantic Metric {m.metric_id}\n{pg_expr};"
         return SyncReport(provider_id=self.provider_id, exported_definitions=exported), []
 
@@ -272,16 +301,15 @@ class PostgresRlsAdapter(DataPlatformPort):
         self, sql: str, principal: AuthPrincipal
     ) -> DryRunDiagnostics:
         try:
-            pg_sql = self.transpile_sql(sql, source_dialect=self.capabilities.sqlglot_dialect)
+            self.check_engine_sql(sql, principal)  # engine text (`engine_sql`), run unchanged
             if self._local_backing is not None:
-                duck_sql = sqlglot.transpile(pg_sql, read="postgres", write="duckdb")[0]
-                diag = await self._local_backing.dry_run_and_estimate_cost(duck_sql, principal)
+                diag = await self._local_backing.dry_run_and_estimate_cost(sql, principal)
                 return diag.model_copy(update={"provider_id": self.provider_id})
             conn = await self._connect()
             try:
                 async with conn.transaction(readonly=True):
                     await self._begin_scoped(conn, principal)
-                    raw = await conn.fetchval(f"EXPLAIN (FORMAT JSON) {pg_sql}")
+                    raw = await conn.fetchval(f"EXPLAIN (FORMAT JSON) {sql}")
             finally:
                 await conn.close()
             plan = (json.loads(raw) if isinstance(raw, str) else raw)[0]["Plan"]
@@ -308,12 +336,11 @@ class PostgresRlsAdapter(DataPlatformPort):
     ) -> pa.Table:
         """Runs Postgres SQL as the principal (READ ONLY txn + RLS settings). Results over
         `row_limit` are flagged truncated (`is_truncated`), never cut silently."""
-        pg_sql = self.transpile_sql(sql, source_dialect=self.capabilities.sqlglot_dialect)
+        self.check_engine_sql(sql, principal)  # engine text (`engine_sql`), run unchanged
         if self._local_backing is not None:
-            duck_sql = sqlglot.transpile(pg_sql, read="postgres", write="duckdb")[0]
-            return await self._local_backing.execute_arrow(duck_sql, principal, row_limit=row_limit)
+            return await self._local_backing.execute_arrow(sql, principal, row_limit=row_limit)
 
-        bounded = pg_sql.rstrip().rstrip(";")
+        bounded = sql.rstrip().rstrip(";")
         if row_limit is not None:
             bounded = f"SELECT * FROM ({bounded}) AS _pg_q LIMIT {int(row_limit) + 1}"
         conn = await self._connect()

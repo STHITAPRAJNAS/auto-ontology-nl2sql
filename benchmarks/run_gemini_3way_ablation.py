@@ -20,7 +20,6 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
-import sqlglot
 from demo_suites import build_bird_enterprise_dirty_suite, fetch_public_chinook_bird_suite
 from google.adk.agents import LlmAgent
 from google.adk.runners import Runner
@@ -223,7 +222,7 @@ def _make_submit_tool(
         state_box["sql"] = sql
         tool_context.actions.skip_summarization = True
         try:
-            tbl = await duck_adapter.execute_arrow(sql, principal=caller, row_limit=50_000)
+            tbl = await duck_adapter.execute_arrow(duck_adapter.engine_sql(sql), principal=caller, row_limit=50_000)
             state_box["rows"] = tbl.to_pylist()
             return {"status": "EXECUTED", "row_count": len(state_box["rows"])}
         except Exception as exc:
@@ -241,13 +240,12 @@ async def run_one_shot_baseline_arm(
     include_static_ontology: bool,
     rpm_delay_sec: float = 4.2,
 ) -> dict[str, Any]:
-    principal = AuthPrincipal(user_id="baseline_user", tenant_id="bench")
+    principal = AuthPrincipal(user_id="baseline_user", tenant_id="bench", allowed_catalogs=("*",))
     results: list[dict[str, Any]] = []
 
     for idx, item in enumerate(items):
         duck, onto, raw_ddl_prompt = db_contexts[item.db_id]
-        gold_duck_sql = sqlglot.transpile(item.gold_sql, read="sqlite", write="duckdb")[0]
-        gold_tbl = await duck.execute_arrow(gold_duck_sql, principal=principal, row_limit=50_000)
+        gold_tbl = await duck.execute_arrow(duck.engine_sql(item.gold_sql, source_dialect="sqlite"), principal=principal, row_limit=50_000)
         gold_rows = gold_tbl.to_pylist()
 
         if not include_static_ontology:
@@ -346,13 +344,12 @@ async def run_full_adk_memory_arm(
         )
         engines[db_id] = (duck, eng)
 
-    principal = AuthPrincipal(user_id="enterprise_analyst", tenant_id="ablation_enterprise")
+    principal = AuthPrincipal(user_id="enterprise_analyst", tenant_id="ablation_enterprise", allowed_catalogs=("*",))
     results: list[dict[str, Any]] = []
 
     for idx, item in enumerate(items):
         duck, eng = engines[item.db_id]
-        gold_duck_sql = sqlglot.transpile(item.gold_sql, read="sqlite", write="duckdb")[0]
-        gold_tbl = await duck.execute_arrow(gold_duck_sql, principal=principal, row_limit=50_000)
+        gold_tbl = await duck.execute_arrow(duck.engine_sql(item.gold_sql, source_dialect="sqlite"), principal=principal, row_limit=50_000)
         gold_rows = gold_tbl.to_pylist()
 
         async def _invoke_adk(

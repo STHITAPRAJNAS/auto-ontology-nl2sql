@@ -2,16 +2,22 @@
 
 from __future__ import annotations
 
+import json
+from collections.abc import Container, Iterable
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from .identifiers import name_key
+
 
 def utc_now_iso() -> str:
     return datetime.now(UTC).isoformat()
 
+
+STEWARD_ROLE = "data_steward"
 
 # ---------------------------------------------------------------------------
 # Zero-Trust Identity & OBO Governance
@@ -19,29 +25,86 @@ def utc_now_iso() -> str:
 
 
 class AuthPrincipal(BaseModel):
-    """Caller identity propagated on-behalf-of (OBO) into ontology & warehouse execution."""
+    """Caller identity propagated on-behalf-of (OBO) into ontology & warehouse execution. Grants
+    nothing unless `allowed_catalogs` says so (`("*",)`: every table; internal jobs use
+    `SYSTEM_PRINCIPAL`)."""
 
     user_id: str
     tenant_id: str = "default_enterprise"
     roles: tuple[str, ...] = ("analyst",)
-    allowed_catalogs: tuple[str, ...] = ("*",)
+    allowed_catalogs: tuple[str, ...] = ()
     row_filter_attributes: dict[str, str] = Field(default_factory=dict)
     obo_token: str | None = None
 
-    def can_access_asset(self, asset_fqn: str) -> bool:
+    def can_access_asset(self, asset_fqn: str, *, dialect: str | None,
+                         known: Container[tuple[str, ...]] = ()) -> bool:
+        """A grant names the table, or its first part, as an engine of `dialect` resolves names
+        (`identifiers.name_key`). `dialect` is that of the provider holding the table (None
+        follows Postgres): no default, so every caller states it. So on Postgres a quoted part
+        (`r23sec."Docs"`) must match exactly, and a part holding a `.` (`"s.h".docs`) is one part.
+        `known`: the keys of the provider's known tables (`NameIndex.known`). A grant that is
+        itself a known table's full name covers only that table, not a schema of the same name
+        (DuckDB `docs` vs `docs.payroll`); a one-part grant covers a one-part name only when a
+        known table has that name (else the engine would fill the qualifiers from its session
+        defaults), or when no table is known at all (no catalog: names are judged as written, as
+        the linter does). An empty or malformed name is never granted."""
+        name = name_key(asset_fqn, dialect)
+        if not name or not all(name):
+            return False
         if "*" in self.allowed_catalogs:
             return True
-        parts = asset_fqn.split(".")
-        catalog_prefix = parts[0].lower()
-        return any(
-            allowed.lower() in (catalog_prefix, asset_fqn.lower())
-            for allowed in self.allowed_catalogs
-        )
+        for g in self.allowed_catalogs:
+            key = name_key(g, dialect)
+            if key == name and (len(name) > 1 or not known or name in known):
+                return True
+            if len(name) > 1 and key == name[:1] and key not in known:
+                return True
+        return False
+
+    @property
+    def key(self) -> str:
+        """The one tenant+user key (chat and /v1/ask sessions, ADK memory, feedback votes). JSON, so
+        ids that contain ':' never collide (`acme` + `eu:ana` vs `acme:eu` + `ana`)."""
+        # Unescaped non-ASCII: ADK's session user_id column is varchar(128).
+        return json.dumps([self.tenant_id, self.user_id], ensure_ascii=False)
+
+    def can_see(self, tables: Iterable[tuple[str, str | None]], *, values: bool = False,
+                known: Container[tuple[str, ...]] = ()) -> bool:
+        """The one rule for showing anything derived from tables (joins, terms, learnings, value
+        hints): every table, given as (name, its provider's dialect), is granted
+        (`can_access_asset`), and stored values (literals, samples, value synonyms) never go to
+        row-filtered callers, since they are profiled or learned without row filters. Stored
+        table names: `EnterpriseOntologyGraph.visible`."""
+        if values and self.row_filter_attributes:
+            return False
+        return all(self.can_access_asset(t, dialect=d, known=known) for t, d in tables)
+
+
+# Internal jobs only (harvest, ontology induction, flywheel healing): never a request's caller.
+SYSTEM_PRINCIPAL = AuthPrincipal(user_id="system", allowed_catalogs=("*",))
 
 
 # ---------------------------------------------------------------------------
 # Hexagonal Provider Metadata, Telemetry & Execution Diagnostics
 # ---------------------------------------------------------------------------
+
+
+def split_principal_key(key: str) -> tuple[str | None, str] | None:
+    """(tenant, user) of an `AuthPrincipal.key`. Also reads the legacy "tenant:user" form when it
+    is unambiguous (one ':'); a bare id has tenant None (unknown). None when ambiguous: fail closed."""
+    try:
+        parsed = json.loads(key)
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, list):  # other JSON (a numeric bare id "42") reads as legacy below
+        ok = len(parsed) == 2 and all(isinstance(p, str) for p in parsed)
+        return (parsed[0], parsed[1]) if ok else None
+    if key.count(":") > 1:
+        return None
+    if ":" not in key:
+        return None, key
+    tenant, _, user = key.rpartition(":")
+    return tenant, user
 
 
 class AssetTier(StrEnum):
@@ -163,6 +226,8 @@ class PhysicalAssetNode(BaseModel):
     partition_columns: list[str] = Field(default_factory=list)
     columns: dict[str, ColumnMetadata] = Field(default_factory=dict)
     mandatory_filters: list[str] = Field(default_factory=list)  # Mined e.g. "is_deleted = FALSE"
+    # sqlglot dialect `mandatory_filters` are written in (`canonical_sql`); None = sqlglot default.
+    mandatory_filters_dialect: str | None = None
     row_count_estimate: int = 0
 
 
@@ -195,9 +260,10 @@ class CanonicalMetric(BaseModel):
     display_name: str
     synonyms: list[str] = Field(default_factory=list)
     description: str = ""
-    canonical_sql_expr: str  # Dialect-neutral SQLGlot expression e.g. "SUM(CASE WHEN status = 'COMPLETED' THEN net_amount ELSE 0 END)"
+    canonical_sql_expr: str  # `canonical_sql` in `sql_dialect`, e.g. "SUM(CASE WHEN status = 'COMPLETED' THEN net_amount ELSE 0 END)"
     source_assets: list[str] = Field(default_factory=list)
     required_filters: list[str] = Field(default_factory=list)
+    sql_dialect: str | None = None  # dialect of canonical_sql_expr and required_filters; None = default
     default_grain: list[str] = Field(default_factory=list)
     confidence: float = 0.95
     cert_status: OntologyCertStatus = OntologyCertStatus.CERTIFIED
@@ -213,6 +279,11 @@ class BusinessConcept(BaseModel):
     mapped_assets: list[str] = Field(default_factory=list)
     mapped_columns: list[str] = Field(default_factory=list)  # "asset_fqn.col"
     cert_status: OntologyCertStatus = OntologyCertStatus.DRAFT
+
+    def tables(self) -> list[str]:
+        """Every table the term reads: its mapped assets and the tables of its mapped columns.
+        The one visibility rule for terms (prompt, glossary listing, restore, writes)."""
+        return [*self.mapped_assets, *(col.rpartition(".")[0] for col in self.mapped_columns)]
 
 
 class ValueAliasMatch(BaseModel):
@@ -256,6 +327,7 @@ class LearnedArtifact(BaseModel):
     trigger_skeleton: str  # Masked question skeleton for sub-5ms template & playbook lookup
     rule_instruction: str  # Compact natural-language/AST rule for prompt injection
     canonical_sql_ast: str | None = None  # Dialect-neutral SQLGlot SQL
+    sql_dialect: str | None = None  # dialect the SQL was checked in (its CTE rules)
     slot_bindings: dict[str, str] = Field(default_factory=dict)
     referenced_columns: list[str] = Field(default_factory=list)
     corroborating_users: list[str] = Field(default_factory=list)
@@ -264,7 +336,7 @@ class LearnedArtifact(BaseModel):
     schema_version_hash: str = ""
     alpha_hits: int = 2
     beta_misses: int = 0
-    feedback_by: list[str] = Field(default_factory=list)  # "tenant:user" — one vote each
+    feedback_by: list[str] = Field(default_factory=list)  # AuthPrincipal.key (legacy "tenant:user"): one vote each
     created_at: str = Field(default_factory=utc_now_iso)
     invalidated_at: str | None = None
 
@@ -307,4 +379,10 @@ class NL2SQLResponse(BaseModel):
     provenance_assets: list[str] = Field(default_factory=list)
     applied_shared_learnings: list[str] = Field(default_factory=list)
     newly_shared_learnings: list[str] = Field(default_factory=list)
+    # Learned from this answer but quarantined: confirming the answer (answer_feedback) shares it.
+    pending_learnings: list[str] = Field(default_factory=list)
+    # True only when the SQL is a shared template a steward taught or users confirmed (like
+    # Genie "trusted assets" / Cortex "verified queries"); trusted_source names that template.
+    trusted: bool = False
+    trusted_source: str = ""
     summary: str = ""

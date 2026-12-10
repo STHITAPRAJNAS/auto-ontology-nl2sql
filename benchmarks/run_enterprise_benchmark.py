@@ -84,10 +84,13 @@ async def run_benchmark() -> dict[str, object]:
     t_induce0 = time.perf_counter()
     ontology = await AutoOntologyInducer(registry).induce()
     induce_ms = round((time.perf_counter() - t_induce0) * 1000.0, 2)
+    # Stage 4 asks for "EMEA": a steward-taught value alias (there are no built-in value synonyms).
+    customers = next(a.asset_fqn for a in ontology.assets.values() if a.asset_fqn.endswith("dim_customers"))
+    ontology.add_value_synonym("emea", customers, "region_code", "EU_MEA")
 
     engine = EnterpriseNL2SQLAgentEngine(registry=registry, ontology=ontology)
-    alice = AuthPrincipal(user_id="alice", tenant_id="fortune100")
-    bob = AuthPrincipal(user_id="bob", tenant_id="fortune100")
+    alice = AuthPrincipal(user_id="alice", tenant_id="fortune100", allowed_catalogs=("*",))
+    bob = AuthPrincipal(user_id="bob", tenant_id="fortune100", allowed_catalogs=("*",))
 
     # Measure PPR subgraph pruning latency across 84 tables
     t_ppr0 = time.perf_counter()

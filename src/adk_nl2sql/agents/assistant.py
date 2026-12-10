@@ -2,13 +2,15 @@
 
 The root `nl2sql_assistant` LlmAgent answers data questions (by calling the NL2SQL workflow as a
 tool) and lets data stewards manage the platform in plain language: inspect tables and joins,
-approve or reject inferred joins, add value synonyms, teach verified SQL, refresh the ontology.
+approve or reject inferred joins, add value synonyms, teach verified SQL, refresh the ontology,
+define glossary terms and metrics, set instructions, import semantic layers, manage benchmarks.
 Every tool is a thin wrapper over `NL2SQLOperations`, the same code the FastAPI routes call, and
 runs as the authenticated caller (role checks happen in the operations, not in the prompt).
 """
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from google.adk.agents import LlmAgent
@@ -23,6 +25,9 @@ from ..security import get_current_principal, principal_context
 from .runtime import build_session_service
 
 MAX_ROWS_TO_MODEL = 50
+log = logging.getLogger(__name__)
+# Any other error's text (engine errors can quote row values) stays in the server log.
+TOOL_FAILED = "the operation failed (details are in the server log)"
 
 INSTRUCTION = """You are the data assistant for an enterprise NL2SQL platform.
 
@@ -32,9 +37,11 @@ INSTRUCTION = """You are the data assistant for an enterprise NL2SQL platform.
 - To explore the schema, use `list_tables`, `describe_table` and `list_joins`.
 - When the user says an answer was wrong and it came from a learned template, call
   `give_answer_feedback` with that template id and `correct=false`.
-- Management actions (`set_join_status`, `add_value_synonym`, `teach_sql`, `refresh_ontology`,
-  `delete_learning`)
-  change shared state for everyone in the tenant. Only call them when the user explicitly asks
+- Management actions change shared state for everyone in the tenant: `teach_sql`,
+  `delete_learning`, and the data steward tools `set_join_status`, `add_value_synonym`,
+  `refresh_ontology`, `upsert_term`, `upsert_metric`, `certify_term`, `import_semantic_layer`,
+  `set_instructions`, `add_benchmark`, `delete_benchmark`, `list_benchmark_candidates` and
+  `approve_benchmark_candidate` (the tool refuses callers without the data_steward role). Only call them when the user explicitly asks
   for that change, and state exactly what you changed afterwards. If a tool returns an `error`
   (for example a missing role), tell the user plainly; do not retry around it.
 - If `ask_data` returns no SQL or abstains, say the data does not cover the question.
@@ -46,6 +53,9 @@ def _run(fn, *args, **kwargs) -> dict[str, Any]:
         return {"result": fn(*args, **kwargs)}
     except OperationError as exc:
         return {"error": str(exc)}
+    except Exception:
+        log.warning("assistant tool %s failed", getattr(fn, "__name__", fn), exc_info=True)
+        return {"error": TOOL_FAILED}
 
 
 async def _arun(coro) -> dict[str, Any]:
@@ -53,6 +63,9 @@ async def _arun(coro) -> dict[str, Any]:
         return {"result": await coro}
     except OperationError as exc:
         return {"error": str(exc)}
+    except Exception:
+        log.warning("assistant tool %s failed", getattr(coro, "__name__", coro), exc_info=True)
+        return {"error": TOOL_FAILED}
 
 
 def build_assistant_tools(ops: NL2SQLOperations) -> list:
@@ -70,6 +83,10 @@ def build_assistant_tools(ops: NL2SQLOperations) -> list:
                 "sql": r.sql, "columns": r.columns, "row_count": len(r.rows),
                 "rows": r.rows[:MAX_ROWS_TO_MODEL], "execution_path": r.execution_path,
                 "confidence": r.confidence, "summary": r.summary,
+                # learning ids for `give_answer_feedback`
+                "applied_shared_learnings": r.applied_shared_learnings,
+                "pending_learnings": r.pending_learnings,
+                "trusted": r.trusted, "trusted_source": r.trusted_source,
             }
         return out
 
@@ -131,9 +148,62 @@ def build_assistant_tools(ops: NL2SQLOperations) -> list:
         """Delete a learned template or rule (its author or an admin only)."""
         return await _arun(ops.delete_learning(get_current_principal(), learning_id))
 
+    async def upsert_term(term_id: str, name: str, description: str = "", synonyms: list[str] | None = None,
+                          tables: list[str] | None = None, columns: list[str] | None = None,
+                          status: str = "verified") -> dict[str, Any]:
+        """Define a business term (stewards only); tables and `table.column` refs must exist."""
+        return await _arun(ops.upsert_term(get_current_principal(), term_id, name, description,
+                                           synonyms or (), tables or (), columns or (), status))
+
+    async def upsert_metric(metric_id: str, display_name: str, sql_expr: str, tables: list[str],
+                            description: str = "", synonyms: list[str] | None = None,
+                            required_filters: list[str] | None = None,
+                            status: str = "certified") -> dict[str, Any]:
+        """Define a governed metric: one SQL expression reused for this measure (stewards only)."""
+        return await _arun(ops.upsert_metric(get_current_principal(), metric_id, display_name, sql_expr, tables,
+                                             description, synonyms or (), required_filters or (), status))
+
+    async def certify_term(term_id: str, status: str) -> dict[str, Any]:
+        """Set a term's or metric's status: certified, verified, draft, deprecated (stewards only)."""
+        return await _arun(ops.certify_term(get_current_principal(), term_id, status))
+
+    async def import_semantic_layer(format: str, content: str, status: str = "verified") -> dict[str, Any]:
+        """Import a wren_mdl, metricflow, cortex_yaml, genie_space or lookml file (stewards only)."""
+        return await _arun(ops.import_semantic_layer(get_current_principal(), format, content, status))
+
+    def get_instructions() -> dict[str, Any]:
+        """The tenant's standing instructions."""
+        return _run(ops.get_instructions, get_current_principal())
+
+    async def set_instructions(instructions: list[str]) -> dict[str, Any]:
+        """Replace the tenant's standing instructions (stewards only)."""
+        return await _arun(ops.set_instructions(get_current_principal(), instructions))
+
+    def list_benchmarks() -> dict[str, Any]:
+        """The tenant's benchmark questions the current user can see."""
+        return _run(ops.list_benchmarks, get_current_principal())
+
+    async def add_benchmark(question: str, expected_sql: str) -> dict[str, Any]:
+        """Add a benchmark question with its known-good SQL, checked and run first (stewards only)."""
+        return await _arun(ops.add_benchmark(get_current_principal(), question, expected_sql))
+
+    async def delete_benchmark(benchmark_id: str) -> dict[str, Any]:
+        """Remove a benchmark question (stewards only)."""
+        return await _arun(ops.delete_benchmark(get_current_principal(), benchmark_id))
+
+    async def list_benchmark_candidates() -> dict[str, Any]:
+        """Draft benchmarks from certified BI query history (stewards only)."""
+        return await _arun(ops.list_benchmark_candidates(get_current_principal()))
+
+    async def approve_benchmark_candidate(candidate_id: str, question: str) -> dict[str, Any]:
+        """Turn a candidate into a benchmark with the question it answers (stewards only)."""
+        return await _arun(ops.approve_benchmark_candidate(get_current_principal(), candidate_id, question))
+
     return [ask_data, list_tables, describe_table, list_joins, set_join_status,
             add_value_synonym, teach_sql, refresh_ontology, list_learnings,
-            give_answer_feedback, delete_learning]
+            give_answer_feedback, delete_learning, upsert_term, upsert_metric, certify_term,
+            import_semantic_layer, get_instructions, set_instructions, list_benchmarks,
+            add_benchmark, delete_benchmark, list_benchmark_candidates, approve_benchmark_candidate]
 
 
 def build_root_agent(ops: NL2SQLOperations, model: str | BaseLlm | None = None) -> LlmAgent:
@@ -167,7 +237,7 @@ class NL2SQLAssistant:
     ) -> dict[str, Any]:
         # Sessions are namespaced by tenant+user so one caller can never resume another's.
         sid = session_id or "default"
-        user_key = f"{principal.tenant_id}:{principal.user_id}"
+        user_key = principal.key
         replies: list[str] = []
         tool_calls: list[dict[str, Any]] = []
         with principal_context(principal):

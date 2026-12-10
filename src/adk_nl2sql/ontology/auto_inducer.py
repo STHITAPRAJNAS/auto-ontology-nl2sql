@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from collections import Counter, defaultdict
 
 import sqlglot
 import sqlglot.expressions as exp
 
 from ..adapters.base import DataPlatformPort, ProviderRegistry
+from ..identifiers import NameIndex, asset_key, quote, short_name, split_name
 from ..models import (
+    SYSTEM_PRINCIPAL,
     AssetTier,
     AuthPrincipal,
     BusinessConcept,
@@ -23,6 +26,7 @@ from ..models import (
     PhysicalAssetNode,
     TableMetadata,
 )
+from .ast_linter import canonical_sql, physical_tables
 from .graph import EnterpriseOntologyGraph
 
 
@@ -37,6 +41,15 @@ _TIER_AUTHORITY: dict[AssetTier, float] = {
     AssetTier.BRONZE: 0.35,
     AssetTier.UNKNOWN: 0.70,
 }
+
+
+_INVARIANT_WORDS = frozenset({"deleted", "void", "voided", "sandbox", "test", "archived", "status"})
+
+
+def _name_tokens(name: str) -> set[str]:
+    """Whole name tokens, split on case changes and any non-alphanumeric: `IsDeleted`,
+    `deletedAt`, `Order Status` and `is_test` match; `latest_reviewer`, `fastestLapTime` do not."""
+    return set(re.findall(r"[a-z0-9]+", re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name).lower()))
 
 
 class AutoOntologyInducer:
@@ -65,6 +78,8 @@ class AutoOntologyInducer:
 
     async def induce(self, graph: EnterpriseOntologyGraph | None = None) -> EnterpriseOntologyGraph:
         onto = graph or EnterpriseOntologyGraph()
+        onto.provider_dialect = self._registry.dialect_of
+        onto.provider_defaults = self._registry.defaults_of
         providers = self._registry.all_providers()
 
         # 1. Harvest metadata, query history, and lineage concurrently across all providers
@@ -85,17 +100,17 @@ class AutoOntologyInducer:
             all_lineage.extend(lineage)
 
         # Compute lineage downstream boost (curated downstream targets get higher authority)
-        downstream_targets = {e.downstream_fqn.lower() for e in all_lineage}
-        upstream_only = {e.upstream_fqn.lower() for e in all_lineage} - downstream_targets
+        downstream_targets = {asset_key(e.downstream_fqn) for e in all_lineage}
+        upstream_only = {asset_key(e.upstream_fqn) for e in all_lineage} - downstream_targets
 
         # 2. Register PhysicalAssetNodes & profile columns concurrently
         sketch_map: dict[tuple[str, str], ColumnValueSketch] = {}
         profile_tasks = []
         for adapter, tmeta in all_tables:
             authority = _TIER_AUTHORITY.get(tmeta.tier, 0.75)
-            if tmeta.asset_fqn.lower() in downstream_targets:
+            if asset_key(tmeta.asset_fqn) in downstream_targets:
                 authority = min(1.0, authority + 0.08)
-            elif tmeta.asset_fqn.lower() in upstream_only and tmeta.tier == AssetTier.UNKNOWN:
+            elif asset_key(tmeta.asset_fqn) in upstream_only and tmeta.tier == AssetTier.UNKNOWN:
                 authority = max(0.30, authority - 0.15)
 
             pks = [c.name for c in tmeta.columns if c.is_primary_key]
@@ -118,12 +133,12 @@ class AutoOntologyInducer:
         sketch_batches = await asyncio.gather(*profile_tasks)
         for batch in sketch_batches:
             for sk in batch:
-                sketch_map[(sk.asset_fqn.lower(), sk.column_name.lower())] = sk
+                sketch_map[(asset_key(sk.asset_fqn), sk.column_name.lower())] = sk
                 onto.index_column_sketch(sk)
                 # Promote a data-unique `*_id` column to PK only when no PK was declared, so a
                 # declared PK is never widened into a fake composite key.
                 if sk.is_unique_key_candidate and sk.column_name.lower().endswith("_id"):
-                    asset = onto.assets.get(sk.asset_fqn.lower())
+                    asset = onto.assets.get(asset_key(sk.asset_fqn))
                     if asset and not asset.primary_keys:
                         asset.primary_keys.append(sk.column_name)
                         if sk.column_name in asset.columns:
@@ -131,23 +146,25 @@ class AutoOntologyInducer:
 
         # 3. Induce Declared FK Joins
         # Short-name fallback only for unambiguous names (same table name in 2 schemas -> no entry)
-        short_counts = Counter(a.asset_fqn.split(".")[-1].lower() for a in onto.assets.values())
+        short_counts = Counter(asset_key(short_name(a.asset_fqn)) for a in onto.assets.values())
         short_to_fqn = {
-            a.asset_fqn.split(".")[-1].lower(): a.asset_fqn
+            asset_key(short_name(a.asset_fqn)): a.asset_fqn
             for a in onto.assets.values()
-            if short_counts[a.asset_fqn.split(".")[-1].lower()] == 1
+            if short_counts[asset_key(short_name(a.asset_fqn))] == 1
         }
         for asset in onto.assets.values():
             for col in asset.columns.values():
                 if col.foreign_key_target:
-                    t_parts = col.foreign_key_target.split(".")
-                    target_tbl = ".".join(t_parts[:-1]).lower()
-                    target_col = t_parts[-1]
+                    try:  # `engine_fqn` of the table, then the column
+                        *t_parts, (target_col, _) = split_name(col.foreign_key_target)
+                    except ValueError:
+                        continue
+                    target_tbl = asset_key(".".join(quote(t) if q else t for t, q in t_parts))
                     # Exact FQN first; short-name fallback only when the target isn't an asset key.
                     target_fqn = (
                         onto.assets[target_tbl].asset_fqn
                         if target_tbl in onto.assets
-                        else short_to_fqn.get(target_tbl.split(".")[-1])
+                        else short_to_fqn.get(asset_key(short_name(target_tbl)))
                     )
                     if target_fqn:
                         card = self._infer_cardinality(
@@ -167,7 +184,7 @@ class AutoOntologyInducer:
                         )
 
         # 4. Mine Query History ASTs (Empirical Joins, Mandatory Filters, Certified Metrics)
-        self._mine_query_history_asts(onto, sketch_map, short_to_fqn, all_queries)
+        self._mine_query_history_asts(onto, sketch_map, all_queries)
 
         # 5. NVIDIA Auto-Ontology "Ground & Reconcile": Empirical SQL Join Probing & Cross-DB Links
         await self._induce_sketch_and_cross_provider_joins(onto, sketch_map)
@@ -220,10 +237,10 @@ class AutoOntologyInducer:
         right_fqn: str,
         right_col: str,
     ) -> JoinCardinality:
-        l_asset = onto.assets.get(left_fqn.lower())
-        r_asset = onto.assets.get(right_fqn.lower())
-        l_sk = sketch_map.get((left_fqn.lower(), left_col.lower()))
-        r_sk = sketch_map.get((right_fqn.lower(), right_col.lower()))
+        l_asset = onto.assets.get(asset_key(left_fqn))
+        r_asset = onto.assets.get(asset_key(right_fqn))
+        l_sk = sketch_map.get((asset_key(left_fqn), left_col.lower()))
+        r_sk = sketch_map.get((asset_key(right_fqn), right_col.lower()))
 
         l_unique = self._is_unique(l_asset, left_col, l_sk)
         r_unique = self._is_unique(r_asset, right_col, r_sk)
@@ -240,32 +257,29 @@ class AutoOntologyInducer:
         self,
         onto: EnterpriseOntologyGraph,
         sketch_map: dict[tuple[str, str], ColumnValueSketch],
-        short_to_fqn: dict[str, str],
         all_queries: list[tuple[DataPlatformPort, HistoricalQueryEvent]],
     ) -> None:
         join_counts: Counter[tuple[str, str, str, str]] = Counter()
         table_query_counts: Counter[str] = Counter()
-        table_filter_counts: dict[str, Counter[str]] = defaultdict(Counter)
+        table_filter_counts: dict[str, Counter[tuple[str, str | None]]] = defaultdict(Counter)
 
-        for adapter, qevent in all_queries:
+        index = NameIndex(self._registry.defaults_of)  # each asset under its own provider's name rules
+        for a in onto.assets.values():
             try:
-                ast = sqlglot.parse_one(qevent.sql, read=adapter.capabilities.sqlglot_dialect)
+                index.add(a.asset_fqn, a.asset_fqn, self._registry.dialect_of(a.provider_id), a.provider_id)
+            except KeyError:
+                index.add(a.asset_fqn, a.asset_fqn, None)
+        for adapter, qevent in all_queries:
+            dialect = adapter.capabilities.sqlglot_dialect  # mined SQL is stored tagged with it
+            try:
+                ast = sqlglot.parse_one(qevent.sql, read=dialect)
+                tables = physical_tables(ast, dialect)
             except Exception:
                 continue
 
-            cte_names = {
-                cte.alias_or_name.lower() for cte in ast.find_all(exp.CTE) if cte.alias_or_name
-            }
             alias_to_fqn: dict[str, str] = {}
-            for tbl in ast.find_all(exp.Table):
-                raw_fqn = ".".join(p for p in (tbl.catalog, tbl.db, tbl.name) if p)
-                if raw_fqn.lower() in cte_names:
-                    continue
-                resolved = (
-                    onto.assets[raw_fqn.lower()].asset_fqn
-                    if raw_fqn.lower() in onto.assets
-                    else short_to_fqn.get(tbl.name.lower())
-                )
+            for _, tbl in tables:
+                resolved = index.lookup(tbl, dialect)[1]
                 if resolved:
                     alias = (tbl.alias or tbl.name).lower()
                     alias_to_fqn[alias] = resolved
@@ -297,13 +311,10 @@ class AutoOntologyInducer:
             if where_node:
                 for pred in self._split_conjuncts(where_node.this):
                     cols = list(pred.find_all(exp.Column))
-                    if len(cols) == 1:
+                    # A subquery would carry SQL over another (maybe ungranted) table.
+                    if len(cols) == 1 and not pred.find(exp.Query, exp.Table):
                         col = cols[0]
-                        col_lower = col.name.lower()
-                        if any(
-                            kw in col_lower
-                            for kw in ("deleted", "void", "sandbox", "test", "archived", "status")
-                        ):
+                        if _INVARIANT_WORDS & _name_tokens(col.name):
                             owner_fqn = alias_to_fqn.get((col.table or "").lower())
                             if not owner_fqn and len(set(alias_to_fqn.values())) == 1:
                                 owner_fqn = next(iter(alias_to_fqn.values()))
@@ -311,8 +322,11 @@ class AutoOntologyInducer:
                                 stripped = pred.copy()
                                 for cnode in stripped.find_all(exp.Column):
                                     cnode.set("table", None)
-                                canonical_pred = stripped.sql()
-                                table_filter_counts[owner_fqn][canonical_pred] += weight
+                                try:
+                                    canonical_pred = canonical_sql(stripped, dialect)
+                                except Exception:  # no faithful same-dialect form: not mined
+                                    continue
+                                table_filter_counts[owner_fqn][(canonical_pred, dialect)] += weight
 
             # Extract certified BI aggregate metrics
             if qevent.is_certified_bi and len(set(alias_to_fqn.values())) == 1:
@@ -324,12 +338,17 @@ class AutoOntologyInducer:
                             expr_copy = alias_expr.this.copy()
                             for cnode in expr_copy.find_all(exp.Column):
                                 cnode.set("table", None)
+                            try:
+                                expr_sql = canonical_sql(expr_copy, dialect)
+                            except Exception:  # no faithful same-dialect form: not mined
+                                continue
                             onto.upsert_metric(
                                 CanonicalMetric(
                                     metric_id=m_id,
                                     display_name=m_id.replace("_", " ").title(),
                                     synonyms=[m_id.replace("_", " ")],
-                                    canonical_sql_expr=expr_copy.sql(),
+                                    canonical_sql_expr=expr_sql,
+                                    sql_dialect=dialect,
                                     source_assets=[src_fqn],
                                     confidence=0.93,
                                 )
@@ -356,12 +375,17 @@ class AutoOntologyInducer:
             total_w = table_query_counts[fqn]
             if total_w < 2:
                 continue
-            asset = onto.assets.get(fqn.lower())
+            asset = onto.assets.get(asset_key(fqn))
             if not asset:
                 continue
-            for pred_sql, p_weight in pred_counter.items():
+            for (pred_sql, dialect), p_weight in pred_counter.items():
+                # shortcut: one dialect tag per asset; a filter in another dialect (an OSI-imported
+                # asset, or history from a second provider) is not added. Tag per filter if needed.
+                if asset.mandatory_filters and asset.mandatory_filters_dialect != dialect:
+                    continue
                 if (p_weight / total_w) >= 0.60 and pred_sql not in asset.mandatory_filters:
                     asset.mandatory_filters.append(pred_sql)
+                    asset.mandatory_filters_dialect = dialect
 
     async def _induce_sketch_and_cross_provider_joins(
         self,
@@ -395,9 +419,9 @@ class AutoOntologyInducer:
                     key_columns[cl].append((asset, col_name))
 
         existing_pairs = {
-            frozenset({e.left_asset.lower(), e.right_asset.lower()}) for e in onto.join_edges
+            frozenset({asset_key(e.left_asset), asset_key(e.right_asset)}) for e in onto.join_edges
         }
-        sys_principal = AuthPrincipal(user_id="system")
+        sys_principal = SYSTEM_PRINCIPAL
 
         for key_name, occurrences in key_columns.items():
             if len(occurrences) < 2:
@@ -405,7 +429,7 @@ class AutoOntologyInducer:
             pk_holders = [
                 (a, c)
                 for a, c in occurrences
-                if self._is_unique(a, c, sketch_map.get((a.asset_fqn.lower(), key_name)))
+                if self._is_unique(a, c, sketch_map.get((asset_key(a.asset_fqn), key_name)))
             ]
             anchors = pk_holders or occurrences[:1]
             for anchor_asset, anchor_col in anchors:
@@ -413,7 +437,7 @@ class AutoOntologyInducer:
                     if anchor_asset.asset_fqn == other_asset.asset_fqn:
                         continue
                     pair_set = frozenset(
-                        {anchor_asset.asset_fqn.lower(), other_asset.asset_fqn.lower()}
+                        {asset_key(anchor_asset.asset_fqn), asset_key(other_asset.asset_fqn)}
                     )
                     if pair_set in existing_pairs:
                         continue
@@ -486,8 +510,8 @@ class AutoOntologyInducer:
         Returns False only if the probe ran cleanly with 0 matches; None if it could not run.
         """
         adapter = self._registry.get(provider_id)
-        q_left = ".".join(_quote_ident(p) for p in left_fqn.split("."))
-        q_right = ".".join(_quote_ident(p) for p in right_fqn.split("."))
+        q_left = ".".join(_quote_ident(t) for t, _ in split_name(left_fqn))
+        q_right = ".".join(_quote_ident(t) for t, _ in split_name(right_fqn))
         lc, rc = _quote_ident(left_col), _quote_ident(right_col)
         # Sampling only the child side is safe: every sampled value is checked against all parents.
         probe_sql = (
@@ -496,9 +520,7 @@ class AutoOntologyInducer:
             f"WHERE EXISTS (SELECT 1 FROM {q_right} p WHERE p.{rc} = c.jk)"
         )
         try:
-            native = sqlglot.transpile(
-                probe_sql, read="postgres", write=adapter.capabilities.sqlglot_dialect
-            )[0]
+            native = adapter.engine_sql(probe_sql, source_dialect="postgres")
             tbl = await adapter.execute_arrow(native, principal=principal, row_limit=1)
             rows = tbl.to_pylist()
             if rows:
@@ -536,6 +558,9 @@ class AutoOntologyInducer:
                         concept_syns[canonical].update([token, *self._abbrev[token]])
 
         for cname, assets_set in concept_assets.items():
+            prior = onto.get_concept(cname.replace(" ", "_"))
+            if prior is not None and prior.cert_status != OntologyCertStatus.DRAFT:
+                continue  # a steward reviewed this term; re-induction must not overwrite it
             onto.upsert_concept(
                 BusinessConcept(
                     concept_id=cname.replace(" ", "_"),

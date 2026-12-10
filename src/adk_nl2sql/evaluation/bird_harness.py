@@ -23,6 +23,7 @@ from google.adk.models.base_llm import BaseLlm
 
 from ..adapters import DuckDBAdapter, ProviderRegistry
 from ..agents import EnterpriseNL2SQLAgentEngine
+from ..learning import GeneralizabilityEngine, SharedLearningMemoryService
 from ..models import AuthPrincipal
 from ..ontology import AutoOntologyInducer
 
@@ -183,6 +184,7 @@ def compute_subgraph_recall(gold_sql: str, retrieved_assets: Sequence[str]) -> f
         except Exception:
             return 1.0
 
+    # Not an access rule; access checks must use ast_linter.physical_tables.
     cte_names = {
         (c.alias_or_name or "").lower() for c in ast.find_all(exp.CTE) if c.alias_or_name
     }
@@ -223,7 +225,10 @@ class BirdBenchmarkHarness:
         item_timeout_s: float = 180.0,
         progress_jsonl: str | Path | None = None,
         engine_opts: dict[str, Any] | None = None,
+        memory_dsn: str | None = None,
     ) -> None:
+        # Protocol B only: persist learnings through adk-memory-platform (Postgres + pgvector).
+        self._memory_dsn = memory_dsn
         self._engine_opts = dict(engine_opts or {})
         self._item_timeout_s = item_timeout_s
         self._progress_jsonl = str(progress_jsonl) if progress_jsonl else None
@@ -252,131 +257,146 @@ class BirdBenchmarkHarness:
 
         # In Protocol B, maintain one persistent engine per database across the stream
         persistent_engines: dict[str, EnterpriseNL2SQLAgentEngine] = {}
+        run_tag = os.urandom(4).hex()  # fresh tenant per run and database: no carry-over between runs or DBs
         if protocol == "protocol_b_self_learning":
             for db_id, (_, reg, onto) in db_contexts.items():
+                memory = None
+                if self._memory_dsn:
+                    memory = SharedLearningMemoryService.create_with_composite_platform(
+                        GeneralizabilityEngine(onto), dsn=self._memory_dsn, tenant_id=f"bird_{run_tag}_{db_id}"
+                    )
+                    await memory.hydrate()
                 persistent_engines[db_id] = EnterpriseNL2SQLAgentEngine(
                     registry=reg,
                     ontology=onto,
+                    memory_service=memory,
                     model=self._model,
                     max_loop_iterations=self._max_loop_iterations,
                     **self._engine_opts,
                     max_subgraph_tables=self._max_subgraph_tables,
                 )
 
-        principal = AuthPrincipal(user_id="bench_analyst", tenant_id="bird_eval_tenant")
-        results: list[BirdItemResult] = []
-        resolved_model_label = str(self._model)
+        try:
+            principal = AuthPrincipal(user_id="bench_analyst", tenant_id="bird_eval_tenant", allowed_catalogs=("*",))
+            results: list[BirdItemResult] = []
+            resolved_model_label = str(self._model)
 
-        for idx, item in enumerate(items):
-            duck, reg, onto = db_contexts[item.db_id]
-            if protocol == "protocol_a_static":
-                # Fresh isolated engine & memory per question (disable Tier-0 cross-item cache)
-                engine = EnterpriseNL2SQLAgentEngine(
-                    registry=reg,
-                    ontology=onto,
-                    model=self._model,
-                    max_loop_iterations=self._max_loop_iterations,
-                    **self._engine_opts,
-                    max_subgraph_tables=self._max_subgraph_tables,
+            for idx, item in enumerate(items):
+                duck, reg, onto = db_contexts[item.db_id]
+                if self._memory_dsn and protocol == "protocol_b_self_learning":
+                    principal = AuthPrincipal(user_id="bench_analyst", tenant_id=f"bird_{run_tag}_{item.db_id}",
+                                              allowed_catalogs=("*",))
+                if protocol == "protocol_a_static":
+                    # Fresh isolated engine & memory per question (disable Tier-0 cross-item cache)
+                    engine = EnterpriseNL2SQLAgentEngine(
+                        registry=reg,
+                        ontology=onto,
+                        model=self._model,
+                        max_loop_iterations=self._max_loop_iterations,
+                        **self._engine_opts,
+                        max_subgraph_tables=self._max_subgraph_tables,
+                    )
+                    disable_cache = True
+                else:
+                    engine = persistent_engines[item.db_id]
+                    disable_cache = False
+
+                resolved_model_label = (
+                    engine._model if isinstance(engine._model, str) else engine._model.model
                 )
-                disable_cache = True
-            else:
-                engine = persistent_engines[item.db_id]
-                disable_cache = False
 
-            resolved_model_label = (
-                engine._model if isinstance(engine._model, str) else engine._model.model
-            )
+                # Gold runs on the original SQLite file, as in official BIRD/Spider evaluation.py
+                # (transpiling gold to DuckDB changed semantics, e.g. integer division).
+                try:
+                    gold_rows, gold_median_ms = self._sqlite_execute(self._db_paths[item.db_id], item.gold_sql)
+                except Exception as exc:
+                    results.append(
+                        BirdItemResult(
+                            question_id=item.question_id, db_id=item.db_id, difficulty=item.difficulty,
+                            question=item.question, predicted_sql="", gold_sql=item.gold_sql,
+                            execution_path="gold_failed", exact_ex=0, soft_subset_ex=0, r_ves=0.0,
+                            subgraph_recall=0.0, iterations_used=0, latency_ms=0.0,
+                            newly_shared_count=0, applied_shared_count=0, error=f"Gold SQL failed: {exc}",
+                        )
+                    )
+                    continue
 
-            # Gold runs on the original SQLite file, as in official BIRD/Spider evaluation.py
-            # (transpiling gold to DuckDB changed semantics, e.g. integer division).
-            try:
-                gold_rows, gold_median_ms = self._sqlite_execute(self._db_paths[item.db_id], item.gold_sql)
-            except Exception as exc:
+                # Run Agent Turn
+                err_str: str | None = None
+                try:
+                    resp = await asyncio.wait_for(
+                        engine.ask(
+                            item.question,
+                            principal=principal,
+                            session_id=f"bench_{protocol}_{item.db_id}_{idx}",
+                            evidence=item.evidence or None,
+                            disable_tier0_cache=disable_cache,
+                        ),
+                        timeout=self._item_timeout_s,
+                    )
+                    pred_sql = resp.sql
+                    exec_path = resp.execution_path
+                    iters = resp.iterations_used
+                    lat_ms = resp.latency_ms
+                    prov_assets = resp.provenance_assets
+                    newly_shared = len(resp.newly_shared_learnings)
+                    applied_shared = len(resp.applied_shared_learnings)
+                except Exception as exc:
+                    pred_sql = ""
+                    exec_path = "error"
+                    iters = 1
+                    lat_ms = 0.0
+                    prov_assets = []
+                    newly_shared = 0
+                    applied_shared = 0
+                    err_str = str(exc)
+
+                pred_rows: list[dict[str, Any]] = []
+                pred_median_ms = 9999.0
+                pred_ok = False
+                if pred_sql:
+                    try:
+                        pred_rows, pred_median_ms = await self._timed_execute(duck, pred_sql, principal)
+                        pred_ok = True
+                    except Exception as exc:
+                        err_str = err_str or f"Predicted SQL execution failed: {exc}"
+
+                # No SQL / failed SQL is wrong even when gold returns zero rows (empty == empty).
+                exact_ex, soft_ex = (
+                    compute_bird_ex_and_soft_ex(pred_rows, gold_rows) if pred_ok else (0, 0)
+                )
+                r_ves = compute_bird_r_ves_reward(exact_ex, gold_median_ms, pred_median_ms)
+                recall = compute_subgraph_recall(item.gold_sql, prov_assets)
+
                 results.append(
                     BirdItemResult(
-                        question_id=item.question_id, db_id=item.db_id, difficulty=item.difficulty,
-                        question=item.question, predicted_sql="", gold_sql=item.gold_sql,
-                        execution_path="gold_failed", exact_ex=0, soft_subset_ex=0, r_ves=0.0,
-                        subgraph_recall=0.0, iterations_used=0, latency_ms=0.0,
-                        newly_shared_count=0, applied_shared_count=0, error=f"Gold SQL failed: {exc}",
+                        question_id=item.question_id,
+                        db_id=item.db_id,
+                        difficulty=item.difficulty,
+                        question=item.question,
+                        predicted_sql=pred_sql,
+                        gold_sql=item.gold_sql,
+                        execution_path=exec_path,
+                        exact_ex=exact_ex,
+                        soft_subset_ex=soft_ex,
+                        r_ves=r_ves,
+                        subgraph_recall=recall,
+                        iterations_used=iters,
+                        latency_ms=lat_ms,
+                        newly_shared_count=newly_shared,
+                        applied_shared_count=applied_shared,
+                        error=err_str,
                     )
                 )
-                continue
 
-            # Run Agent Turn
-            err_str: str | None = None
-            try:
-                resp = await asyncio.wait_for(
-                    engine.ask(
-                        item.question,
-                        principal=principal,
-                        session_id=f"bench_{protocol}_{item.db_id}_{idx}",
-                        evidence=item.evidence or None,
-                        disable_tier0_cache=disable_cache,
-                    ),
-                    timeout=self._item_timeout_s,
-                )
-                pred_sql = resp.sql
-                exec_path = resp.execution_path
-                iters = resp.iterations_used
-                lat_ms = resp.latency_ms
-                prov_assets = resp.provenance_assets
-                newly_shared = len(resp.newly_shared_learnings)
-                applied_shared = len(resp.applied_shared_learnings)
-            except Exception as exc:
-                pred_sql = ""
-                exec_path = "error"
-                iters = 1
-                lat_ms = 0.0
-                prov_assets = []
-                newly_shared = 0
-                applied_shared = 0
-                err_str = str(exc)
+                if self._progress_jsonl:
+                    with open(self._progress_jsonl, "a", encoding="utf-8") as fh:
+                        fh.write(json.dumps({"protocol": protocol, **asdict(results[-1])}, default=str) + "\n")
 
-            pred_rows: list[dict[str, Any]] = []
-            pred_median_ms = 9999.0
-            pred_ok = False
-            if pred_sql:
-                try:
-                    pred_rows, pred_median_ms = await self._timed_execute(duck, pred_sql, principal)
-                    pred_ok = True
-                except Exception as exc:
-                    err_str = err_str or f"Predicted SQL execution failed: {exc}"
-
-            # No SQL / failed SQL is wrong even when gold returns zero rows (empty == empty).
-            exact_ex, soft_ex = (
-                compute_bird_ex_and_soft_ex(pred_rows, gold_rows) if pred_ok else (0, 0)
-            )
-            r_ves = compute_bird_r_ves_reward(exact_ex, gold_median_ms, pred_median_ms)
-            recall = compute_subgraph_recall(item.gold_sql, prov_assets)
-
-            results.append(
-                BirdItemResult(
-                    question_id=item.question_id,
-                    db_id=item.db_id,
-                    difficulty=item.difficulty,
-                    question=item.question,
-                    predicted_sql=pred_sql,
-                    gold_sql=item.gold_sql,
-                    execution_path=exec_path,
-                    exact_ex=exact_ex,
-                    soft_subset_ex=soft_ex,
-                    r_ves=r_ves,
-                    subgraph_recall=recall,
-                    iterations_used=iters,
-                    latency_ms=lat_ms,
-                    newly_shared_count=newly_shared,
-                    applied_shared_count=applied_shared,
-                    error=err_str,
-                )
-            )
-
-            if self._progress_jsonl:
-                with open(self._progress_jsonl, "a", encoding="utf-8") as fh:
-                    fh.write(json.dumps({"protocol": protocol, **asdict(results[-1])}, default=str) + "\n")
-
-        return self._summarize(protocol, resolved_model_label, results)
+            return self._summarize(protocol, resolved_model_label, results)
+        finally:  # Protocol B's per-database memory pools
+            for engine in persistent_engines.values():
+                await engine.close()
 
     @staticmethod
     def _sqlite_execute(db_path: str, sql: str, repeats: int = 3) -> tuple[list[dict[str, Any]], float]:
@@ -400,6 +420,7 @@ class BirdBenchmarkHarness:
         duck: DuckDBAdapter, sql: str, principal: AuthPrincipal, repeats: int = 3
     ) -> tuple[list[dict[str, Any]], float]:
         # Warmup + capture rows
+        sql = duck.engine_sql(sql)  # adapters run engine text unchanged
         tbl = await duck.execute_arrow(sql, principal=principal, row_limit=50_000)
         rows = tbl.to_pylist()
         timings: list[float] = []

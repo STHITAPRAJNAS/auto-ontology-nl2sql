@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 from pathlib import Path
 
 from demo_suites import build_bird_enterprise_dirty_suite, fetch_public_chinook_bird_suite
@@ -55,6 +56,7 @@ async def run_cli_benchmark(args: argparse.Namespace) -> dict:
         max_loop_iterations=args.max_iterations,
         progress_jsonl=args.progress_jsonl,
         engine_opts={"answer_columns": args.answer_columns, "allow_abstain": not args.no_abstain},
+        memory_dsn=args.memory_dsn,
     )
 
     output: dict = {"suite": suite_name, "selected_model": selected_model, "protocols": {}}
@@ -109,6 +111,8 @@ def main() -> None:
     parser.add_argument("--answer-columns", choices=["strict", "inclusive"], default="strict")
     parser.add_argument("--no-abstain", action="store_true", help="every question is answerable")
     parser.add_argument("--verbose-items", action="store_true")
+    parser.add_argument("--memory-dsn", default=os.environ.get("NL2SQL_MEMORY_DSN"),
+                        help="Self-learning protocol: persist learnings via adk-memory-platform (Postgres).")
     parser.add_argument("--out-json", default=None)
     parser.add_argument("--progress-jsonl", default=None, help="Append each scored item here as it finishes.")
 

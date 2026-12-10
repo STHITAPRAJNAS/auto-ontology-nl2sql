@@ -1,0 +1,3 @@
+# Versions the suite is tested on (pip -c): an unpinned resolve picked sqlglot 30.39 in Docker.
+# Keep in step with pyproject.toml.
+sqlglot==30.35.0

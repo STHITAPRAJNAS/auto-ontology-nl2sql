@@ -1,0 +1,16 @@
+.git
+.venv*
+.env
+.env.*
+!.env.example
+**/__pycache__
+**/*.py[cod]
+.pytest_cache
+.ruff_cache
+benchmarks/results
+benchmarks/.cache
+log.txt
+HANDOFF.md
+.super-team
+SynologyDrive
+.SynologyWorkingDirectory

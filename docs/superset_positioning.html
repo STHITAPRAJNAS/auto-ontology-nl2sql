@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Superset positioning</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+/* VOICE work: a positioning brief for the team, conclusion first, every claim sourced
+   IDEA an engineering datasheet comparing parts: one dense capability grid, our column as the highlighted part
+   PICTURE the capability matrix itself, dots for documented / partial / not offered, our today and target columns tinted
+   COLOUR cobalt #1240e0 title strip, white, black ink, pale #eef2ff zones; night #0a0d18
+   TYPE Space Grotesk 600 display + Inter text
+   LAYOUT title strip, then the matrix full width; below, gaps as a ranked list beside the positioning line; phone stacks */
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#0a0d18);--ink:light-dark(#0d0f14,#e8ebf5);--mute:light-dark(#4a5164,#a3abc2);--rule:light-dark(#d9deea,#262c40);--zone:light-dark(#eef2ff,#141a30);--co:#1240e0;--co2:light-dark(#1240e0,#7c9bff);--ok:light-dark(#0d0f14,#e8ebf5)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Inter,system-ui,sans-serif;overflow-x:clip}
+h1,h2,h3{font-family:"Space Grotesk",Inter,sans-serif;font-weight:600;letter-spacing:-.02em;line-height:1.08;margin:0}
+h1{font-size:clamp(30px,4.4vw,48px);text-wrap:balance;max-width:24ch}
+h2{font-size:clamp(22px,2.6vw,28px);margin-bottom:14px;text-wrap:balance}
+h3{font-size:18px;margin-bottom:4px}
+p{margin:0 0 12px;max-width:70ch}
+a{color:var(--co2)}
+.band{padding:clamp(28px,4vw,56px) max(5vw,16px)}
+.wrap{max-width:1240px;margin:0 auto}
+.strip{background:var(--co);color:#fff}
+.strip p{color:#dfe6ff;font-size:17px;margin-top:14px}
+.strip .ask{color:#fff;font-weight:500}
+.scroll{overflow-x:auto}
+.nav{display:flex;gap:18px;flex-wrap:wrap;margin-top:20px;font-size:14px}
+.nav a{color:#fff;text-decoration:underline;text-underline-offset:3px}
+table{border-collapse:collapse;width:100%}
+.mx{min-width:760px;font-size:14px}
+.mx th,.mx td{padding:9px 8px;border-bottom:1px solid var(--rule);vertical-align:top}
+.mx thead th{font-family:"Space Grotesk",Inter,sans-serif;font-weight:600;font-size:14px;text-align:center;border-bottom:2px solid var(--ink)}
+.mx thead th:first-child{text-align:left}
+.mx td:first-child{width:30%}
+.mx td:not(:first-child){text-align:center}
+.mx .us{background:var(--zone)}
+.mx .cap{font-weight:600}
+.mx .sub{display:block;color:var(--mute);font-size:13px;font-weight:400}
+.d{display:inline-block;width:14px;height:14px;border-radius:50%;border:2px solid var(--ok);vertical-align:-2px}
+.d.f{background:var(--ok)}
+.d.h{background:linear-gradient(90deg,var(--ok) 50%,transparent 50%)}
+.d.q{border-style:dotted;opacity:.6}
+.note{display:block;font-size:12px;color:var(--mute);margin-top:3px;line-height:1.3}
+.key{display:flex;flex-wrap:wrap;gap:18px;font-size:13px;color:var(--mute);margin-top:12px}
+.key span{display:inline-flex;gap:6px;align-items:center}
+.cols{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);gap:clamp(24px,4vw,56px)}
+.zone{background:var(--zone)}
+ol.gaps{list-style:none;margin:0;padding:0;counter-reset:g}
+ol.gaps li{counter-increment:g;display:grid;grid-template-columns:2.2em minmax(0,1fr);gap:4px 10px;padding:14px 0;border-top:1px solid var(--rule)}
+ol.gaps li::before{content:counter(g);font-family:"Space Grotesk",sans-serif;font-weight:600;font-size:22px;color:var(--co2);line-height:1}
+ol.gaps p{margin:0;color:var(--mute);font-size:15px}
+.tag{display:inline-block;font-size:12px;padding:1px 8px;border-radius:10px;border:1px solid var(--rule);color:var(--mute);margin-left:6px;white-space:nowrap;font-weight:400;font-family:Inter,sans-serif;letter-spacing:0}
+.pos{font-family:"Space Grotesk",sans-serif;font-size:clamp(20px,2.2vw,24px);line-height:1.3;letter-spacing:-.01em;border-left:4px solid var(--co2);padding-left:16px;margin:0 0 18px}
+ul.plain{margin:0 0 12px;padding-left:20px}
+ul.plain li{margin-bottom:6px}
+.risk td,.risk th{padding:10px 8px;border-bottom:1px solid var(--rule);text-align:left;vertical-align:top;font-size:15px}
+.risk th{font-family:"Space Grotesk",sans-serif;font-weight:600;border-bottom:2px solid var(--ink)}
+.src{font-size:14px;columns:2;column-gap:40px}
+.src li{margin-bottom:6px;break-inside:avoid}
+.small{font-size:13px;color:var(--mute)}
+@media(max-width:900px){.cols{grid-template-columns:minmax(0,1fr)}.src{columns:1}}
+@media(max-width:600px){.risk{font-size:13px}.stack thead{display:none}.stack tr{display:grid;padding-block:10px;border-bottom:1px solid var(--rule)}.stack td{display:flow-root;border:0;padding:3px 0;padding-inline-start:7.5em}.stack td::before{content:attr(data-l);float:inline-start;width:7em;margin-inline-start:-7.5em;color:var(--mute);font-size:13px}}
+</style>
+<script>new MutationObserver(()=>{for(const c of document.querySelectorAll('.stack td:not([data-l])')){let i=0,p=c;while(p=p.previousElementSibling)i+=p.colSpan;c.dataset.l=c.closest('table').rows[0].cells[i]?.textContent||''}}).observe(document,{childList:true,subtree:true})</script>
+</head>
+<body>
+
+<header class="band strip">
+  <div class="wrap">
+    <h1>Each competitor owns one layer. We can be the layer that reads all of them.</h1>
+    <p>Genie, Cortex Analyst and Looker answer questions well inside their own warehouse and their own semantic layer. Atlan owns the governed context but not the answering. Our engine already works across warehouses and builds its own model of the data. To claim to be a superset, it must also <em>import</em> what customers already curated in those tools.</p>
+    <p class="ask">Update, 6 December 2026: the trusted flag, glossary and governed metrics, tenant instructions, per-tenant benchmarks, an MCP server and Wren MDL / dbt MetricFlow importers are now built natively. Next: store those in Postgres, add Genie, Cortex and LookML importers, then prove at scale before marketing as a superset.</p>
+    <nav class="nav scroll" aria-label="Sections"><a href="#matrix">Comparison</a><a href="#have">Where we lead</a><a href="#gaps">Gaps to close</a><a href="#position">Positioning</a><a href="#risks">Risks</a><a href="#sources">Sources</a></nav>
+  </div>
+</header>
+
+<section class="band" id="matrix">
+  <div class="wrap">
+    <h2>Capability comparison</h2>
+    <p class="small">Competitor columns are based on vendor documentation and announcements as of December 2026, not hands-on testing. "Us today" is checked against our code; "Us target" is after the gaps below are closed.</p>
+    <div class="scroll" role="region" aria-label="Capability matrix" tabindex="0">
+      <table class="mx" id="mx"></table>
+    </div>
+    <div class="key">
+      <span><i class="d f"></i> Documented feature</span>
+      <span><i class="d h"></i> Partial or limited</span>
+      <span><i class="d"></i> Not offered or not documented</span>
+      <span><i class="d q"></i> Not checked</span>
+    </div>
+  </div>
+</section>
+
+<section class="band zone" id="have">
+  <div class="wrap cols">
+    <div>
+      <h2>Where we already go beyond them</h2>
+      <ul class="plain">
+        <li><b>No hand-built semantic layer needed.</b> The ontology is induced from catalog metadata, query history, lineage and column profiles. Looker needs LookML and Wren needs its MDL model; Genie and Cortex lean on author-written instructions or semantic views (Snowflake's Autopilot now drafts these from existing queries).</li>
+        <li><b>Answers that span warehouses.</b> One question can join Databricks, Snowflake and Postgres tables. Each vendor assistant answers inside its own platform.</li>
+        <li><b>Checks before a query runs.</b> Blocks writes, unauthorised catalogs, missing mandatory filters and one-to-many joins that multiply rows, and estimates cost first. Repairs and retries automatically.</li>
+        <li><b>Runs as the user.</b> On-behalf-of tokens on Databricks and Postgres row-level security, so warehouse permissions apply to every query.</li>
+        <li><b>Learning with a review gate.</b> Learned examples stay private until the user confirms them or a second user reaches the same result; demoted after wrong-answer votes; tenant, private and cross-tenant scopes.</li>
+        <li><b>Two-way semantic sync.</b> Already exports and imports Databricks metric views and Snowflake Cortex semantic-model YAML, so learned metrics can flow back to the native tools.</li>
+      </ul>
+    </div>
+    <div>
+      <h2>Where they are ahead</h2>
+      <ul class="plain">
+        <li><b>Production maturity:</b> polished interfaces, customers, support. We have none of these yet.</li>
+        <li><b>Curated trust:</b> we now flag answers served from steward-taught or user-confirmed SQL, but only on the cached-template path; Genie and Cortex also match trusted SQL during generation.</li>
+        <li><b>Evaluation tooling:</b> we now run per-tenant benchmark sets, but stewards write them by hand; Atlan's Context Engineering Studio generates them.</li>
+        <li><b>Multi-step analysis:</b> Genie agent mode and Looker BI agents return structured reports. We answer one question at a time.</li>
+        <li><b>Durability:</b> glossary edits, instructions and benchmarks live in server memory; they are lost on restart until they move to Postgres like learnings.</li>
+        <li><b>Proof at scale:</b> our large-catalog path is unit-tested against a fake workspace only.</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="gaps">
+  <div class="wrap cols">
+    <div>
+      <h2>Gaps to close, in order</h2>
+      <ol class="gaps">
+        <li><div><h3>Store governance data in Postgres <span class="tag">small</span></h3><p>Glossary edits, metrics, instructions and benchmarks must survive restarts and be shared by every server, as learnings already are.</p></div></li>
+        <li><div><h3>Import curated context from the remaining tools <span class="tag">largest lever</span></h3><p>Done: Wren AI MDL and dbt MetricFlow YAML (both Apache-2.0 formats). Still to do: Genie instructions and trusted assets, Snowflake semantic views and verified queries, LookML views and explores, Apache Ossie files. Human-curated SQL should enter as trusted examples.</p></div></li>
+        <li><div><h3>Align our OSI adapter with the Apache Ossie spec <span class="tag">small</span></h3><p>Our adapter follows an earlier OSI-style YAML. Matching the published spec makes import and export work with Snowflake, dbt, Salesforce, Databricks and others in the working group.</p></div></li>
+        <li><div><h3>Generate benchmarks from query history <span class="tag">medium</span></h3><p>Benchmarks exist but are written by hand. We already read warehouse query history; turn certified dashboard queries into draft benchmark questions for stewards to approve.</p></div></li>
+        <li><div><h3>Proof at scale <span class="tag">needs spend</span></h3><p>A real Databricks workspace with thousands of tables; Spider 2.0; a self-learning study with real user feedback. Our BIRD dev result is 72% (Sonnet with a judge) versus leaders at 80–83%.</p></div></li>
+        <li><div><h3>Multi-step analysis mode <span class="tag">medium</span></h3><p>Break a broad question into several checked queries and return a short report, matching Genie agent mode.</p></div></li>
+      </ol>
+    </div>
+    <div id="position">
+      <h2>Positioning once the first two gaps land</h2>
+      <p class="pos">The governed answer layer across every warehouse and semantic layer. It reads what you already curated in Genie, Cortex, Looker, dbt, Ossie and Atlan, checks every query before it runs, learns only what users confirm, and writes what it learns back.</p>
+      <h3>Messages by buyer</h3>
+      <ul class="plain">
+        <li><b>Multi-cloud data teams:</b> one assistant across Databricks, Snowflake and Postgres instead of one per platform.</li>
+        <li><b>Teams already on Genie or Cortex:</b> keep your instructions and verified queries; we import them and add cross-warehouse answers and safety checks.</li>
+        <li><b>Atlan customers:</b> your governed context becomes the grounding for answers, with warehouse permissions enforced per user.</li>
+        <li><b>Teams with no semantic layer yet:</b> start answering from the catalog on day one; export what we learn as metric views or semantic views later.</li>
+      </ul>
+      <h3>Claims to avoid until proven</h3>
+      <ul class="plain">
+        <li>"More accurate than Genie / Cortex": we have no head-to-head test.</li>
+        <li>"Scales to thousands of tables": not yet run on a real large workspace.</li>
+        <li>"Gets smarter over time": not yet measured with real user feedback.</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section class="band zone" id="risks">
+  <div class="wrap">
+    <h2>Risks to the superset strategy</h2>
+    <div class="scroll">
+      <table class="risk stack">
+        <thead><tr><th>Risk</th><th>Why it matters</th><th>Mitigation</th></tr></thead>
+        <tbody>
+          <tr><td>Vendors close the gap</td><td>Genie, Cortex and Looker ship monthly; Looker already reads Snowflake semantic views.</td><td>Lead on what they can't sell: answers across competing warehouses.</td></tr>
+          <tr><td>Importer upkeep</td><td>Each source format and API changes; some (Genie agent mode) are still beta.</td><td>Prefer the Ossie spec as the common format; keep each importer thin.</td></tr>
+          <tr><td>Atlan as partner or rival</td><td>Atlan positions its context layer as what makes any agent accurate.</td><td>Integrate through its MCP server and position as the answering engine on top.</td></tr>
+          <tr><td>Accuracy claims in the market</td><td>Vendors quote 90%+ with a semantic layer on their own tests.</td><td>Publish our own customer-style eval sets and methodology rather than matching headline numbers.</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="sources">
+  <div class="wrap">
+    <h2>Sources</h2>
+    <ul class="src">
+      <li><a href="https://docs.databricks.com/aws/en/genie-agents/concepts">Databricks: Genie Agents concepts</a></li>
+      <li><a href="https://docs.databricks.com/aws/en/genie-agents/agent-mode">Databricks: Genie agent mode</a></li>
+      <li><a href="https://learn.microsoft.com/en-au/azure/databricks/genie-agents/tune-quality">Azure Databricks: tune Genie Agent quality</a></li>
+      <li><a href="https://docs.snowflake.com/en/release-notes/2026/other/2026-04-05-semantic-views-verified-queries">Snowflake: verified queries in semantic views (Apr 2026)</a></li>
+      <li><a href="https://docs.snowflake.com/en/user-guide/views-semantic/autopilot">Snowflake: Semantic View Autopilot</a></li>
+      <li><a href="https://docs.snowflake.com/release-notes/2025/other/2025-12-02-cortex-analyst-optimization">Snowflake: optimize semantic views with verified queries</a></li>
+      <li><a href="https://atlan.com/mcp/">Atlan: MCP server</a></li>
+      <li><a href="https://atlan.com/context-engineering-studio/">Atlan: Context Engineering Studio</a></li>
+      <li><a href="https://atlan.com/snowflake-summit-2026-announcements/">Atlan: Snowflake Summit 2026 announcements</a></li>
+      <li><a href="https://atlan.com/know/ai-agent/data-for-ai/text-to-sql-for-enterprise.md">Atlan: text-to-SQL for enterprise (vendor accuracy claims)</a></li>
+      <li><a href="https://cloud.google.com/blog/products/business-intelligence/looker-updates-for-agentic-bi-at-next26">Google Cloud: Looker updates at Next '26</a></li>
+      <li><a href="https://cloud.google.com/blog/products/data-analytics/conversational-analytics-in-google-data-cloud-in-q326">Google Cloud: Conversational Analytics GA</a></li>
+      <li><a href="https://www.snowflake.com/en/blog/open-semantic-interchanges-specs-finalized/">Snowflake: OSI specification published</a></li>
+      <li><a href="https://ossie.apache.org/">Apache Ossie (incubating), formerly OSI</a></li>
+      <li><a href="https://github.com/Canner/WrenAI">Wren AI on GitHub</a></li>
+      <li><a href="https://querio.ai/articles/wren-ai-vs-vanna-ai-open-source-text-to-sql-compared">Querio: Wren AI vs Vanna (third-party)</a></li>
+    </ul>
+    <p class="small">ThoughtSpot was not researched. Competitor features change monthly; re-check before external use.</p>
+  </div>
+</section>
+
+<script>
+{
+  const cols = ["Genie (Databricks)", "Cortex Analyst (Snowflake)", "Looker / BigQuery CA", "Atlan", "Wren AI", "Us today", "Us target"];
+  // f = documented, h = partial, n = not offered/documented, q = not checked
+  const rows = [
+    ["Works without a hand-built semantic layer", "Model induced from catalog, history, lineage", ["h","h","n","h","n","f","f"], ["Uses Unity metadata plus author instructions","Autopilot drafts semantic views","Needs LookML","Context from catalog","Needs MDL model","",""]],
+    ["Uses semantic layers from other vendors", "Genie, Cortex, LookML, dbt, Ossie, Atlan", ["n","h","h","f","n","h","f"], ["","Leads the OSI spec","Reads Snowflake semantic views","Catalogs many sources","","Metric views, Cortex YAML, OSI-style YAML, Wren MDL, dbt MetricFlow",""]],
+    ["One answer across several warehouses", "Join Databricks + Snowflake + Postgres", ["n","n","n","h","q","f","f"], ["","","","Read-only SQL per warehouse via MCP","","Federated execution",""]],
+    ["Checks queries before running", "Row-multiplying joins, mandatory filters, cost", ["q","h","h","n","q","f","f"], ["","Relationships in semantic view","Joins defined in LookML","","","Linter, dry run, auto-repair",""]],
+    ["Runs as the user", "Warehouse permissions on every query", ["f","f","f","h","q","f","f"], ["","","","Per-user context filtering","","Databricks OBO, Postgres RLS",""]],
+    ["Curated trusted answers", "Human-approved SQL marked as trusted", ["f","f","h","h","h","f","f"], ["Trusted assets","Verified queries","","","Example pairs","Trusted flag on approved-template answers",""]],
+    ["Business glossary and instructions", "Terms, governed metrics, standing rules", ["f","h","h","f","h","f","f"], ["Instructions","Semantic view descriptions","LookML descriptions","Glossary","MDL descriptions","Glossary, metrics, tenant instructions",""]],
+    ["Learns from use, with review", "Shares only what users confirm", ["h","h","n","h","h","f","f"], ["Authors curate","Optimizes from verified queries","","Studio suggests context","Memory and examples","Review gate added Dec 2026",""]],
+    ["Customer evaluation sets", "Per-customer test questions", ["f","q","q","f","q","f","f"], ["Benchmarks","","","Generated eval suites","","Per-tenant benchmarks, hand-written",""]],
+    ["Multi-step analysis reports", "", ["f","q","f","n","q","n","f"], ["Agent mode","","BI agents","","","",""]],
+    ["MCP or agent API", "", ["h","f","f","f","f","f","f"], ["APIs, agent mode in beta","REST API","CA API","MCP server","MCP server","MCP server, REST API, ADK agent",""]],
+    ["Production product and customers", "", ["f","f","f","f","f","n","n"], ["","","","","Open source, Apache-2.0","",""]],
+  ];
+  const esc = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+  const label = {f:"Documented feature", h:"Partial or limited", n:"Not offered or not documented", q:"Not checked"};
+  const dot = k => `<i class="d ${k === "n" ? "" : k}" role="img" aria-label="${label[k]}"></i>`;
+  const head = `<thead><tr><th scope="col">Capability</th>${cols.map((c, i) => `<th scope="col"${i > 4 ? ' class="us"' : ""}>${esc(c)}</th>`).join("")}</tr></thead>`;
+  const body = rows.map(([cap, sub, marks, notes]) =>
+    `<tr><td><span class="cap">${esc(cap)}</span>${sub ? `<span class="sub">${esc(sub)}</span>` : ""}</td>` +
+    marks.map((m, i) => `<td${i > 4 ? ' class="us"' : ""}>${dot(m)}${notes[i] ? `<span class="note">${esc(notes[i])}</span>` : ""}</td>`).join("") +
+    `</tr>`).join("");
+  document.getElementById("mx").innerHTML = head + `<tbody>${body}</tbody>`;
+}
+</script>
+</body>
+</html>

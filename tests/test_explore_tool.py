@@ -10,7 +10,7 @@ from google.adk.models.llm_request import LlmRequest
 from google.adk.models.llm_response import LlmResponse
 from google.genai import types
 
-from adk_nl2sql import AutoOntologyInducer, DuckDBAdapter, ProviderRegistry
+from adk_nl2sql import AuthPrincipal, AutoOntologyInducer, DuckDBAdapter, ProviderRegistry
 from adk_nl2sql.agents import EnterpriseNL2SQLAgentEngine
 
 
@@ -47,7 +47,8 @@ async def test_exploration_result_is_not_the_answer() -> None:
     engine = EnterpriseNL2SQLAgentEngine(
         registry=reg, ontology=await AutoOntologyInducer(reg).induce(), model=LookThenAnswer()
     )
-    resp = await engine.ask("Total sales in the north?", disable_tier0_cache=True)
+    resp = await engine.ask("Total sales in the north?", disable_tier0_cache=True,
+                            principal=AuthPrincipal(user_id="a", allowed_catalogs=("*",)))
     assert "SUM(amount)" in resp.sql
     assert resp.rows == [{"total": 30.0}]
 
@@ -73,3 +74,31 @@ def test_catalog_queries_are_never_final_answers() -> None:
     assert _CATALOG_QUERY.search("SELECT table_name FROM information_schema.tables")
     assert _CATALOG_QUERY.search("select name from sqlite_master")
     assert not _CATALOG_QUERY.search("SELECT schema_name, COUNT(*) FROM sales GROUP BY 1")
+
+
+# Review 23 M-R2 / S-N3: user-facing principals grant nothing by default; internal jobs say so.
+@pytest.mark.asyncio
+async def test_principals_grant_nothing_unless_they_say_so(tmp_path) -> None:
+    import json
+
+    from adk_nl2sql.models import SYSTEM_PRINCIPAL
+    from adk_nl2sql.security import get_current_principal
+    from adk_nl2sql.server import load_api_keys
+
+    assert not AuthPrincipal(user_id="u").can_access_asset("sales", dialect=None)
+    assert not get_current_principal().can_access_asset("sales", dialect=None)
+    keys = tmp_path / "keys.json"
+    keys.write_text(json.dumps({"k1": {"user_id": "a"}, "k2": {"user_id": "b", "allowed_catalogs": ["sales"]}}))
+    loaded = load_api_keys(str(keys))
+    assert not loaded["k1"].can_access_asset("sales", dialect=None) and loaded["k2"].can_access_asset("sales", dialect=None)
+    assert SYSTEM_PRINCIPAL.can_access_asset("anything", dialect=None)
+
+    duck = DuckDBAdapter(provider_id="duck")
+    duck.execute_ddl("CREATE TABLE sales (sale_id INT PRIMARY KEY, region VARCHAR, amount DOUBLE);"
+                     "INSERT INTO sales VALUES (1,'North',10);")
+    reg = ProviderRegistry()
+    reg.register(duck, is_default=True)
+    engine = EnterpriseNL2SQLAgentEngine(
+        registry=reg, ontology=await AutoOntologyInducer(reg).induce(), model=LookThenAnswer())
+    resp = await engine.ask("Total sales in the north?", disable_tier0_cache=True)  # no principal
+    assert resp.rows == []

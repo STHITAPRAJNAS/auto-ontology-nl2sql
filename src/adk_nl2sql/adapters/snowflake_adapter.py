@@ -8,10 +8,11 @@ from typing import Any
 
 import httpx
 import pyarrow as pa
-import sqlglot
 import yaml
 
+from ..identifiers import Defaults, engine_fqn
 from ..models import (
+    SYSTEM_PRINCIPAL,
     AssetTier,
     AuthPrincipal,
     CanonicalMetric,
@@ -24,8 +25,21 @@ from ..models import (
     SyncReport,
     TableMetadata,
 )
+from ..ontology.ast_linter import canonical_sql, render_sql
 from .base import DataPlatformPort
-from .duckdb_adapter import DuckDBAdapter
+from .duckdb_adapter import DuckDBAdapter, apply_row_limit
+
+
+def _cast(raw: pa.Array, steps: list[pa.DataType]) -> pa.Array | None:
+    """`raw` cast through each type in turn; None when there are no steps or a value does not cast."""
+    if not steps:
+        return None
+    try:
+        for t in steps:
+            raw = raw.cast(t)
+    except (pa.ArrowInvalid, pa.ArrowNotImplementedError):
+        return None
+    return raw
 
 
 class SnowflakeCortexAdapter(DataPlatformPort):
@@ -75,6 +89,15 @@ class SnowflakeCortexAdapter(DataPlatformPort):
     def capabilities(self) -> ProviderCapabilities:
         return self._capabilities
 
+    @property
+    def local_backing(self) -> DataPlatformPort | None:
+        return self._local_backing
+
+    def default_qualifiers(self) -> Defaults:
+        # The SQL API runs every statement in the configured database (case-sensitive there); the
+        # schema is the user's default, not known here (in local mode: the backing's).
+        return engine_fqn([self._database], "snowflake"), (self._local_backing.default_qualifiers()[1] if self._local_backing else None)
+
     async def harvest_catalog_metadata(
         self, schemas: Sequence[str] | None = None
     ) -> Sequence[TableMetadata]:
@@ -100,10 +123,10 @@ class SnowflakeCortexAdapter(DataPlatformPort):
             WHERE t.TABLE_SCHEMA != 'INFORMATION_SCHEMA'
             ORDER BY t.TABLE_SCHEMA, t.TABLE_NAME, c.ORDINAL_POSITION
         """
-        tbl = await self._execute_snowflake_rest(sql, AuthPrincipal(user_id="system"))
+        tbl = await self._execute_snowflake_rest(sql, SYSTEM_PRINCIPAL)
         grouped: dict[str, TableMetadata] = {}
         for row in tbl.to_pylist():
-            fqn = f"{row['TABLE_CATALOG']}.{row['TABLE_SCHEMA']}.{row['TABLE_NAME']}"
+            fqn = engine_fqn((row["TABLE_CATALOG"], row["TABLE_SCHEMA"], row["TABLE_NAME"]), "snowflake")
             if fqn not in grouped:
                 grouped[fqn] = TableMetadata(
                     provider_id=self.provider_id,
@@ -135,7 +158,7 @@ class SnowflakeCortexAdapter(DataPlatformPort):
             ORDER BY START_TIME DESC
             LIMIT {int(limit)}
         """
-        tbl = await self._execute_snowflake_rest(sql, AuthPrincipal(user_id="system"))
+        tbl = await self._execute_snowflake_rest(sql, SYSTEM_PRINCIPAL)
         return [
             HistoricalQueryEvent(
                 query_id=str(r["QUERY_ID"]),
@@ -148,6 +171,8 @@ class SnowflakeCortexAdapter(DataPlatformPort):
         ]
 
     async def harvest_lineage_edges(self) -> Sequence[LineageEdge]:
+        """Known limit: a live Snowflake account returns no lineage (ACCOUNT_USAGE is not read);
+        only a local backing's lineage is returned."""
         if self._local_backing is not None:
             return await self._local_backing.harvest_lineage_edges()
         return []
@@ -155,6 +180,8 @@ class SnowflakeCortexAdapter(DataPlatformPort):
     async def profile_columns(
         self, asset_fqn: str, columns: Sequence[str] | None = None
     ) -> Sequence[ColumnValueSketch]:
+        """Known limit: a live Snowflake account is not profiled (no value sketches, so no value
+        hints or literal repair); only a local backing is."""
         if self._local_backing is not None:
             return await self._local_backing.profile_columns(asset_fqn, columns)
         return []
@@ -189,7 +216,7 @@ class SnowflakeCortexAdapter(DataPlatformPort):
                     "name": m.metric_id,
                     "synonyms": m.synonyms,
                     "description": m.description or m.display_name,
-                    "expr": sqlglot.transpile(m.canonical_sql_expr, write="snowflake")[0],
+                    "expr": render_sql(m.canonical_sql_expr, m.sql_dialect, "snowflake"),
                 }
             )
 
@@ -209,7 +236,7 @@ class SnowflakeCortexAdapter(DataPlatformPort):
                 )
                 dims = [str(d.get("expr") or d.get("name")) for d in tbl_spec.get("dimensions", [])]
                 for msr in tbl_spec.get("measures", []):
-                    canonical_expr = sqlglot.transpile(str(msr["expr"]), read="snowflake")[0]
+                    canonical_expr = canonical_sql(str(msr["expr"]), "snowflake")
                     imported.append(
                         CanonicalMetric(
                             metric_id=str(msr["name"]),
@@ -219,6 +246,7 @@ class SnowflakeCortexAdapter(DataPlatformPort):
                             canonical_sql_expr=canonical_expr,
                             source_assets=[fqn] if fqn else [],
                             default_grain=dims,
+                            sql_dialect="snowflake",
                         )
                     )
 
@@ -232,14 +260,13 @@ class SnowflakeCortexAdapter(DataPlatformPort):
         self, sql: str, principal: AuthPrincipal
     ) -> DryRunDiagnostics:
         try:
-            sf_sql = self.transpile_sql(sql, source_dialect="snowflake")
+            self.check_engine_sql(sql, principal)  # engine text (`engine_sql`), run unchanged
             if self._local_backing is not None:
-                duck_sql = sqlglot.transpile(sf_sql, read="snowflake", write="duckdb")[0]
-                diag = await self._local_backing.dry_run_and_estimate_cost(duck_sql, principal)
+                diag = await self._local_backing.dry_run_and_estimate_cost(sql, principal)
                 return diag.model_copy(update={"provider_id": self.provider_id})
 
             explain_tbl = await self._execute_snowflake_rest(
-                f"EXPLAIN USING JSON {sf_sql}", principal
+                f"EXPLAIN USING JSON {sql}", principal
             )
             rows = explain_tbl.to_pylist()
             plan_obj = json.loads(str(next(iter(rows[0].values())))) if rows else {}
@@ -282,16 +309,21 @@ class SnowflakeCortexAdapter(DataPlatformPort):
             )
 
     async def execute_arrow(
-        self, sql: str, principal: AuthPrincipal, row_limit: int = 500
+        self, sql: str, principal: AuthPrincipal, row_limit: int | None = 500
     ) -> pa.Table:
-        sf_sql = self.transpile_sql(sql, source_dialect="snowflake")
+        """Results over `row_limit` (None = unbounded) are flagged truncated, never cut silently."""
+        self.check_engine_sql(sql, principal)  # engine text (`engine_sql`), run unchanged
         if self._local_backing is not None:
-            duck_sql = sqlglot.transpile(sf_sql, read="snowflake", write="duckdb")[0]
-            return await self._local_backing.execute_arrow(duck_sql, principal, row_limit=row_limit)
-        bounded = f"SELECT * FROM ({sf_sql.rstrip().rstrip(';')}) AS _sf_q LIMIT {int(row_limit)}"
-        return await self._execute_snowflake_rest(bounded, principal)
+            return await self._local_backing.execute_arrow(sql, principal, row_limit=row_limit)
+        bounded = sql.rstrip().rstrip(";")
+        if row_limit is not None:  # one extra row, so truncation is detected
+            bounded = f"SELECT * FROM ({bounded}) AS _sf_q LIMIT {int(row_limit) + 1}"
+        return apply_row_limit(await self._execute_snowflake_rest(bounded, principal), row_limit)
 
     async def _execute_snowflake_rest(self, sql: str, principal: AuthPrincipal) -> pa.Table:
+        # System-side only: runs `sql` with no check. Callers pass either text that
+        # `check_engine_sql` already passed (execute_arrow, dry run) or fixed catalog queries
+        # as SYSTEM_PRINCIPAL. Never call it with caller text directly.
         if not self._account_url:
             raise RuntimeError("SnowflakeCortexAdapter requires account_url or local_backing.")
         token = principal.obo_token or self._service_token
@@ -320,10 +352,23 @@ class SnowflakeCortexAdapter(DataPlatformPort):
             )
             resp.raise_for_status()
             body = resp.json()
-        cols = [
-            c["name"]
-            for c in body.get("resultSetMetaData", {}).get("rowType", [])
-        ]
-        data = body.get("data") or []
-        pylist = [dict(zip(cols, row, strict=False)) for row in data]
-        return pa.Table.from_pylist(pylist) if pylist else pa.table({c: [] for c in cols})
+        return self._arrow_result(body.get("resultSetMetaData", {}).get("rowType", []), body.get("data") or [])
+
+    @staticmethod
+    def _arrow_result(row_type: list[dict[str, Any]], data: list[list[Any]]) -> pa.Table:
+        """SQL API v2 results are strings: typed by `rowType` (text that does not cast, and types
+        not listed, stay strings). from_arrays keeps duplicate column names."""
+        arrays = []
+        for i, c in enumerate(row_type):
+            raw = pa.array([row[i] if i < len(row) else None for row in data], pa.string())
+            kind, scale = str(c.get("type", "text")).lower(), int(c.get("scale") or 0)
+            precision = int(c.get("precision") or 38)
+            targets = {"real": [pa.float64()], "boolean": [pa.bool_()], "date": [pa.int32(), pa.date32()],
+                       # NUMBER(38,0) holds most integers: int64 when every value fits
+                       "fixed": [pa.int64()] if scale == 0 else []}.get(kind, [])
+            fallback = pa.decimal128(precision, scale) if kind == "fixed" else None
+            typed = _cast(raw, targets)  # `is None`, not falsiness: an empty result keeps its type
+            if typed is None and fallback is not None:
+                typed = _cast(raw, [fallback])
+            arrays.append(raw if typed is None else typed)
+        return pa.Table.from_arrays(arrays, names=[c["name"] for c in row_type])
