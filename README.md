@@ -124,8 +124,9 @@ per-user warehouse grants or row-level security. What this model does not cover 
   (`staging.orders`, an attached `x.orders`, `otherdb.s.t`, another provider's id) is refused as
   `UNKNOWN_TABLE` with a did-you-mean hint. Where the adapter cannot know a default (the live
   Snowflake or Databricks schema; Postgres when its connection cannot be asked) the extra qualifier
-  is refused, not dropped: name the table as the ontology lists it. Postgres asks its connection
-  once and keeps the answer.
+  is refused, not dropped: name the table as the ontology lists it. Postgres reads its defaults once
+  per adapter; a later change to the schemas `search_path` resolves to is not seen (see the
+  short-stored-names limit).
 - **Short stored names.** When an ontology is library-built (`upsert_asset`, OSI) or harvested in
   local mode, a stored name can have fewer parts than the engine's full name (`orders`, `U`). The
   engine then completes it from its session defaults (Postgres `search_path`, the Snowflake or
@@ -145,7 +146,8 @@ per-user warehouse grants or row-level security. What this model does not cover 
   access-checked, so this affects only the answer.
 - **Names with spaces on case-folding engines.** A stored part with a space or punctuation (`My Tx`,
   as a Postgres or Snowflake provider on a local DuckDB backing stores it) can only be written
-  quoted, so on Postgres and Snowflake it keeps its exact case: `"my tx"` does not name `My Tx`.
+  quoted, so on Postgres and Snowflake it keeps its exact case: `"my tx"` does not name `My Tx`, and
+  a grant string holding a space (`My Tx`) matches exact text rather than folding.
 - **Snowflake live (REST) account.** No lineage (`ACCOUNT_USAGE` is not read) and no value profiling;
   only a local backing is harvested for these.
 - **DuckDB row filters.** DuckDB does not enforce `row_filter_attributes`; only grants apply. Use

@@ -1,22 +1,24 @@
 # Session Handoff — `adk-auto-ontology-nl2sql`
 
-1. **Last Updated**: 2026-12-10 12:58 EST (`Windows`)
+1. **Last Updated**: 2026-12-10 23:27 EST (`Windows`)
 2. **Current Goal & Status**:
-   - All security, governance, persistence, vendor semantic-importer, and CLI/Tier-0 fixes verified end-to-end in Docker (`815 passed` across 26 suites, `ruff` 0 errors) and merged/pushed to `main` (`https://github.com/STHITAPRAJNAS/auto-ontology-nl2sql`).
-   - **Major Capabilities & Hardening Complete**:
-     - **4-Layer Engine-Text & Exact-Key Security Boundary**: Deny-by-default `AuthPrincipal` (`allowed_catalogs=()`), quote/case-aware `identifiers.py`, `pin_sql` + `engine_sql` + `check_engine_sql` across `DuckDB`, `Postgres`, `Snowflake`, and `Databricks`, CTE/subquery scope RBAC, `row_limit + 1` truncation metadata (`is_truncated`), DuckDB `enable_external_access = false`, and error-oracle redaction.
-     - **Durable Postgres Governance, Memory & Sessions**: `GovernanceStore` (`nl2sql_governance` write-through for glossary terms, governed metrics, tenant instructions, and benchmarks), `PlaybookArtifactStore` (`platform_playbooks` in Postgres 16 + `pgvector`), `DatabaseSessionService`, and real `NOSUPERUSER NOBYPASSRLS` `PostgresRlsAdapter` verified in `docker-compose.yml` (`--profile test` + live two-process restart E2E).
-     - **3-Surface Parity (`FastAPI` + `NL2SQLAssistant` + `MCPServer`)**: Shared `NL2SQLOperations` layer exposing analyst & `data_steward` operations identically across REST, terminal/chat ADK agent, and `adk-nl2sql mcp` stdio server, plus `--postgres-schema` / `search_path` auto-harvesting in `cli.py` and profiled string-value slot masking in `teach_feedback`.
-     - **Vendor Semantic Layer Importers**: Zero-dependency importers for Snowflake Cortex YAML (`verified_queries`), Databricks Genie Space v2 JSON, Looker LookML, Wren AI MDL, and dbt MetricFlow YAML (`adapters/semantic_importers.py`), plus certified query-history benchmark candidate mining.
-     - **Real Paired Public Benchmarks**:
-       - **Full BIRD Dev (`1,533`–`1,534` items, Haiku 5.5)**: **`64.6%` EX** vs **`59.6%`** plain Claude ($p < 0.0001$; **`65.3%`** with 3-run execution voting; **`69.7%`** on Sonnet 5.5 512-item tune split).
-       - **Spider 2.0-Lite (`135` local SQLite tasks, Haiku 5.5)**: **`60.7%` EX** (`--answer-columns inclusive --no-abstain`) vs `58.5%` baseline ($p = 0.76$, tuned on split; `45.9%` frozen strict config).
+   - All realistic local real-setup E2E tests, unconstrained latest-dependency checks (`sqlglot 30.40.0`, `duckdb 2.0.1`, `google-adk 2.16.1`), and isolated Linux Docker Compose tests (`820 / 820` passing tests across 27 suites, `ruff` 0 errors) verified and pushed to `main` (`https://github.com/STHITAPRAJNAS/auto-ontology-nl2sql`).
+   - **Real-Setup Fixes & Verifications Completed**:
+     - **Real 1536-d Neural Embeddings in `pgvector`**: Added `GenaiMatryoshkaEmbeddingAdapter` (`NL2SQL_EMBEDDING_PROVIDER=gemini` / `gemini-embedding-001` with normalized 1536-d Matryoshka vectors and loud failure on missing credentials/unknown provider) in `src/adk_nl2sql/learning/memory_service.py`; verified rank-1 zero-word-overlap paraphrase retrieval in Docker `pgvector:pg16`.
+     - **Multi-User Consensus Across Real LLM SQL Variance**: Added AST-scoped `equivalent_template_sql` (`_canonical_template_fingerprint`) in `src/adk_nl2sql/learning/memory_service.py` so independent LLM runs from distinct users corroborate `TENANT_CANDIDATE -> TENANT_SHARED` despite output-alias, single-scope table-alias, inner-join order, and commutative `=` / `AND` predicate ordering differences (without weakening anti-poisoning checks).
+     - **`FORCE ROW LEVEL SECURITY` Profiling & Durable Steward Synonyms**: Updated `PostgresRlsAdapter.profile_columns` (`src/adk_nl2sql/adapters/postgres_adapter.py`) to run in a `READ ONLY` transaction under `SYSTEM_PRINCIPAL` (`app.user_id = 'system'`) while keeping values hidden from row-filtered callers, and persisted steward `add_value_synonym` through `GovernanceStore` (`src/adk_nl2sql/governance_store.py`, `src/adk_nl2sql/operations.py`) across restarts and ontology refreshes.
+     - **Model Router & `N12` Hardening**: Updated `src/adk_nl2sql/agents/model_router.py` (`gemini-3.5-flash-lite` default replacing retired `gemini-2.5-flash` 404, plus `ANTHROPIC_KEY_FILE` `~` expansion in SDK & CLI) and closed the `N12` `_did_you_mean` visibility-before-fallback existence oracle in `src/adk_nl2sql/ontology/ast_linter.py`.
+     - **Live 4-Stage Real-Setup E2E Verification (`0` mocks)**: Verified (1) 1536-d `gemini-embedding-001` `pgvector` retrieval, (2) stdio `adk-nl2sql mcp` OS subprocess + `mcp.ClientSession` driven by live `gemini-3.5-flash-lite` + steward role denial, (3) two-process `adk-nl2sql serve` hard restart with `DatabaseSessionService` (`postgresql+asyncpg://...`) preserving `/v1/agent/chat` history, and (4) 2-user `Protocol B` self-learning (`~1,955 ms` cold LLM -> `~94 ms` warm `tier0_template_cache`, `0` LLM calls) + `NOBYPASSRLS` cross-tenant isolation.
 3. **Recent Changes**:
-   - `adk-auto-ontology-nl2sql/Dockerfile`, `.dockerignore`, `docker-compose.yml`, `docker/constraints.txt`, `docker/run-tests.sh`, `README.md`, `docs/superset_positioning.html`
-   - `adk-auto-ontology-nl2sql/src/adk_nl2sql/identifiers.py`, `governance_store.py`, `mcp_server.py`, `operations.py`, `server.py`, `cli.py`, `models.py`
-   - `adk-auto-ontology-nl2sql/src/adk_nl2sql/adapters/` (`base.py`, `duckdb_adapter.py`, `postgres_adapter.py`, `snowflake_adapter.py`, `databricks_adapter.py`, `federated.py`, `osi_yaml_adapter.py`, `semantic_importers.py`)
-   - `adk-auto-ontology-nl2sql/src/adk_nl2sql/agents/` (`runtime.py`, `assistant.py`, `model_router.py`), `ontology/` (`graph.py`, `auto_inducer.py`, `ast_linter.py`), `learning/` (`generalizability.py`, `memory_service.py`, `flywheel.py`), `evaluation/` (`bird_harness.py`)
-   - `adk-auto-ontology-nl2sql/tests/` (26 unit, security-boundary, and Docker Postgres integration test suites)
+   - `adk-auto-ontology-nl2sql/src/adk_nl2sql/learning/memory_service.py`
+   - `adk-auto-ontology-nl2sql/src/adk_nl2sql/adapters/postgres_adapter.py`
+   - `adk-auto-ontology-nl2sql/src/adk_nl2sql/governance_store.py`
+   - `adk-auto-ontology-nl2sql/src/adk_nl2sql/operations.py`
+   - `adk-auto-ontology-nl2sql/src/adk_nl2sql/agents/model_router.py`
+   - `adk-auto-ontology-nl2sql/src/adk_nl2sql/cli.py`
+   - `adk-auto-ontology-nl2sql/src/adk_nl2sql/ontology/ast_linter.py`
+   - `adk-auto-ontology-nl2sql/README.md`
+   - `adk-auto-ontology-nl2sql/tests/test_learning_fixes.py`, `tests/test_identifiers.py`, `tests/test_governance_postgres_integration.py`
 4. **Next Steps / Blockers**:
-   - Align `OsiSemanticInterchangeAdapter` with the finalized Apache Ossie (incubating) YAML schema.
-   - Test live large-catalog scale against a multi-thousand-table Databricks/Snowflake workspace and add multi-step report mode (`Genie agent mode` parity).
+   - External cloud credentials required for live remote Databricks Unity Catalog and Snowflake SQL REST v2 verification (plus implementing live Snowflake REST lineage/column profiling).
+   - Align `OsiSemanticInterchangeAdapter` with the finalized Apache Ossie (incubating) YAML schema and benchmark 1,000+ table enterprise catalogs with a live LLM.

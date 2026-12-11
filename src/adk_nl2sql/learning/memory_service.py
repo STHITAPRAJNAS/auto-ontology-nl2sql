@@ -76,6 +76,142 @@ def normalized_sql(sql: str, dialect: str | None) -> str | None:
     return None if parsed is None else normalize_tree(parsed)
 
 
+def _flatten_and(expr: sqlglot.exp.Expression) -> list[sqlglot.exp.Expression]:
+    if isinstance(expr, sqlglot.exp.Paren) and isinstance(expr.this, sqlglot.exp.And):
+        return _flatten_and(expr.this)
+    if isinstance(expr, sqlglot.exp.And):
+        return _flatten_and(expr.this) + _flatten_and(expr.expression)
+    return [expr]
+
+
+def _canonicalize_predicates(ast: sqlglot.exp.Expression) -> None:
+    """Canonicalize commutative `=` operands and associative/commutative `AND` chains in place."""
+    for eq in list(ast.find_all(sqlglot.exp.EQ)):
+        left_s = normalize_tree(eq.this)
+        right_s = normalize_tree(eq.expression)
+        if right_s < left_s:
+            left_copy = eq.this.copy()
+            eq.set("this", eq.expression.copy())
+            eq.set("expression", left_copy)
+
+    for node in list(ast.walk()):
+        if isinstance(node, sqlglot.exp.And) and not isinstance(
+            node.parent, (sqlglot.exp.And, sqlglot.exp.Paren)
+        ):
+            parts = sorted(_flatten_and(node), key=normalize_tree)
+            rebuilt = parts[0].copy()
+            for p in parts[1:]:
+                rebuilt = sqlglot.exp.and_(rebuilt, p.copy(), copy=False)
+            node.replace(rebuilt)
+
+
+def _canonical_template_fingerprint(sql: str | None, dialect: str | None = None) -> str | None:
+    """AST-scoped structural fingerprint for template corroboration across independent LLM runs.
+
+    Two SQL templates compute the same relational result when they differ only by unreferenced
+    top-level SELECT output aliases, single-instance table aliases (excluding self-joins and
+    nested subqueries/CTEs), commutative `=` / `AND` ordering, or plain INNER JOIN table order.
+    """
+    if not sql:
+        return None
+    tree = parse_sql(sql, None) or (parse_sql(sql, dialect) if dialect else None)
+    if tree is None:
+        return None
+    ast = tree.copy()
+    if isinstance(ast, sqlglot.exp.Select):
+        referenced_idents: set[str] = set()
+        for clause_key in ("group", "having", "order"):
+            clause = ast.args.get(clause_key)
+            if clause is not None:
+                for col in clause.find_all(sqlglot.exp.Column):
+                    if not col.table:
+                        referenced_idents.add(col.name.lower())
+        ast.set(
+            "expressions",
+            [
+                proj.this.copy()
+                if isinstance(proj, sqlglot.exp.Alias)
+                and proj.alias
+                and proj.alias.lower() not in referenced_idents
+                else proj
+                for proj in ast.expressions
+            ],
+        )
+
+        has_nested_query = any(
+            isinstance(n, (sqlglot.exp.Select, sqlglot.exp.Union, sqlglot.exp.CTE)) and n is not ast
+            for n in ast.walk()
+        )
+        from_clause = ast.args.get("from_") or ast.args.get("from")
+        joins = list(ast.args.get("joins") or [])
+        if (
+            not has_nested_query
+            and not ast.args.get("with_")
+            and from_clause is not None
+            and isinstance(from_clause.this, sqlglot.exp.Table)
+            and all(isinstance(j.this, sqlglot.exp.Table) for j in joins)
+        ):
+            tbl_nodes: list[sqlglot.exp.Table] = [from_clause.this, *(j.this for j in joins)]
+            phys_names = [
+                ".".join(p.lower() for p in (t.catalog, t.db, t.name) if p) for t in tbl_nodes
+            ]
+            short_names = [t.name.lower() for t in tbl_nodes]
+            if len(set(phys_names)) == len(phys_names) and len(set(short_names)) == len(short_names):
+                alias_to_short: dict[str, str] = {}
+                for t in tbl_nodes:
+                    alias_to_short[(t.alias or t.name).lower()] = t.name.lower()
+                    alias_to_short[t.name.lower()] = t.name.lower()
+                    t.set("alias", None)
+                for col in ast.find_all(sqlglot.exp.Column):
+                    if col.table and col.table.lower() in alias_to_short:
+                        col.set(
+                            "table",
+                            sqlglot.exp.Identifier(
+                                this=alias_to_short[col.table.lower()], quoted=False
+                            ),
+                        )
+                    elif (
+                        not col.table
+                        and len(tbl_nodes) == 1
+                        and not col.name.startswith("__SLOT_")
+                    ):
+                        col.set(
+                            "table",
+                            sqlglot.exp.Identifier(this=short_names[0], quoted=False),
+                        )
+                if joins and all(
+                    not j.side and not j.kind and not j.args.get("using") for j in joins
+                ):
+                    predicates: list[sqlglot.exp.Expression] = [
+                        j.args["on"].copy() for j in joins if j.args.get("on") is not None
+                    ]
+                    if ast.args.get("where") is not None:
+                        predicates.append(ast.args["where"].this.copy())
+                    sorted_tables = sorted(tbl_nodes, key=normalize_tree)
+                    from_clause.set("this", sorted_tables[0].copy())
+                    ast.set("joins", [sqlglot.exp.Join(this=t.copy()) for t in sorted_tables[1:]])
+                    if predicates:
+                        combined = predicates[0]
+                        for p in predicates[1:]:
+                            combined = sqlglot.exp.and_(combined, p, copy=False)
+                        ast.set("where", sqlglot.exp.Where(this=combined))
+
+    _canonicalize_predicates(ast)
+    return normalize_tree(ast)
+
+
+def equivalent_template_sql(
+    sql_a: str | None, sql_b: str | None, dialect: str | None = None
+) -> bool:
+    if not sql_a or not sql_b:
+        return False
+    if sql_a == sql_b:
+        return True
+    fp_a = _canonical_template_fingerprint(sql_a, dialect)
+    fp_b = _canonical_template_fingerprint(sql_b, dialect)
+    return fp_a is not None and fp_a == fp_b
+
+
 def _table_names(parsed: sqlglot.exp.Expression) -> frozenset[str]:
     # Cheap template-match pre-check only (CTE names included); never an access rule; use
     # shows_only_visible_tables / physical_tables for visibility.
@@ -143,9 +279,83 @@ def _import_platform() -> Any:
     return ams
 
 
-def default_embedding_adapter(dim: int = EMBEDDING_DIM) -> Any:
-    """Local sentence-transformers if installed, else the platform's deterministic hash embedder."""
+EMBEDDING_PROVIDER_ENV = "NL2SQL_EMBEDDING_PROVIDER"
+EMBEDDING_MODEL_ENV = "NL2SQL_EMBEDDING_MODEL"
+
+
+class GenaiMatryoshkaEmbeddingAdapter:
+    """Google GenAI neural embedding adapter requesting exact `output_dimensionality` (e.g. 1536)."""
+
+    def __init__(
+        self,
+        model: str = "gemini-embedding-001",
+        output_dimensionality: int = EMBEDDING_DIM,
+        api_key: str | None = None,
+    ) -> None:
+        self.model = model
+        self.output_dimensionality = output_dimensionality
+        self._api_key = api_key or os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY")
+        if not self._api_key:
+            raise RuntimeError(
+                "NL2SQL_EMBEDDING_PROVIDER=gemini requires GOOGLE_API_KEY or GEMINI_API_KEY."
+            )
+        self._client: Any = None
+
+    def _get_client(self) -> Any:
+        if self._client is None:
+            from google import genai
+
+            self._client = genai.Client(api_key=self._api_key)
+        return self._client
+
+    async def embed(self, text: str) -> list[float]:
+        import asyncio
+        import math
+
+        client = self._get_client()
+        resp = await asyncio.to_thread(
+            client.models.embed_content,
+            model=self.model,
+            contents=text,
+            config=types.EmbedContentConfig(output_dimensionality=self.output_dimensionality),
+        )
+        values = list(resp.embeddings[0].values)
+        if len(values) != self.output_dimensionality:
+            raise RuntimeError(
+                f"Expected {self.output_dimensionality}-d embedding from {self.model}, got {len(values)}"
+            )
+        norm = math.sqrt(sum(v * v for v in values))
+        return [v / norm for v in values] if norm > 0 else values
+
+
+def default_embedding_adapter(dim: int = EMBEDDING_DIM, provider: str | None = None) -> Any:
+    """Resolve the embedding adapter for pgvector persistence.
+
+    Explicit `provider` or `NL2SQL_EMBEDDING_PROVIDER` (`gemini` | `sentence-transformers` | `hash`)
+    fails loudly if its dependency or API key is missing. When unset, uses local
+    `sentence-transformers` if installed, else deterministic hash embeddings for offline execution.
+    """
     ams = _import_platform()
+    chosen = (provider or os.environ.get(EMBEDDING_PROVIDER_ENV) or "").strip().lower()
+    model = (os.environ.get(EMBEDDING_MODEL_ENV) or "").strip()
+    if chosen == "gemini":
+        return GenaiMatryoshkaEmbeddingAdapter(
+            model=model or "gemini-embedding-001",
+            output_dimensionality=dim,
+        )
+    if chosen in ("sentence-transformers", "sentence_transformers", "st"):
+        import sentence_transformers  # type: ignore[import-not-found]  # noqa: F401
+
+        return ams.LocalSentenceTransformerEmbeddingAdapter(
+            model_name=model or "all-MiniLM-L6-v2",
+            target_dim=dim,
+        )
+    if chosen == "hash":
+        return ams.DeterministicHashEmbeddingAdapter(dim=dim)
+    if chosen:
+        raise ValueError(
+            f"Unknown {EMBEDDING_PROVIDER_ENV}={chosen!r}; expected 'gemini', 'sentence-transformers', or 'hash'."
+        )
     try:
         import sentence_transformers  # type: ignore[import-not-found]  # noqa: F401
     except ImportError:
@@ -459,11 +669,18 @@ class SharedLearningMemoryService(BaseMemoryService):
                 if incoming.author_user_id not in target.corroborating_users:
                     target.corroborating_users.append(incoming.author_user_id)
                 # A steward re-teaching a retired template's exact SQL revives it like new SQL.
+                same_sql = incoming.canonical_sql_ast == target.canonical_sql_ast or (
+                    target.kind == ArtifactKind.VERIFIED_TEMPLATE
+                    and equivalent_template_sql(
+                        incoming.canonical_sql_ast,
+                        target.canonical_sql_ast,
+                        incoming.sql_dialect or target.sql_dialect,
+                    )
+                )
                 newer_verified_sql = (
                     incoming.verified_by_execution
                     and incoming.canonical_sql_ast
-                    and (incoming.canonical_sql_ast != target.canonical_sql_ast
-                         or (may_replace_shared and target.invalidated_at))
+                    and (not same_sql or (may_replace_shared and target.invalidated_at))
                 )
                 shared = target.scope in (ShareScope.TENANT_SHARED, ShareScope.PORTABLE_PLAYBOOK)
                 if (target.kind == ArtifactKind.VERIFIED_TEMPLATE and newer_verified_sql

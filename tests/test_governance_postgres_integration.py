@@ -75,10 +75,12 @@ async def _engine() -> tuple[NL2SQLOperations, GovernanceStore]:
 async def test_governance_survives_restart(pg) -> None:
     ops, store = await _engine()
     term = f"region_{RUN}"
+    syn_alias = f"n_{RUN}"
     await ops.upsert_term(A, term, "Region", description="Sales territory",
                           columns=["sales.region"], status="draft")
     await ops.upsert_metric(A, METRIC, "Revenue", "SUM(amount) * 1", ["sales"])
     await ops.certify_term(A, term, "certified")
+    await ops.add_value_synonym(A, syn_alias, "sales", "region", "north")
     await ops.set_instructions(A, ["Amounts are in EUR."])
     keep = await ops.add_benchmark(A, "Total sales?", "SELECT SUM(amount) FROM sales")
     drop = await ops.add_benchmark(A, "Count?", "SELECT COUNT(*) FROM sales")
@@ -91,12 +93,14 @@ async def test_governance_survives_restart(pg) -> None:
         assert onto.get_concept(term).cert_status.value == "certified"
         assert onto.get_concept(term).description == "Sales territory"
         assert onto.get_metric(METRIC).canonical_sql_expr == "SUM(amount) * 1"
+        assert [vm.canonical_value for vm in onto.retrieve_subgraph(f"sales in {syn_alias}", A).value_matches] == ["north"]
         assert ops2.get_instructions(A) == ["Amounts are in EUR."]
         assert [b["benchmark_id"] for b in ops2.list_benchmarks(A)] == [keep["benchmark_id"]]
 
         await ops2.refresh_ontology(A)  # AC4: induction must not reset steward items
         assert onto.get_metric(METRIC).canonical_sql_expr == "SUM(amount) * 1"
         assert onto.get_concept(term).description == "Sales territory"
+        assert [vm.canonical_value for vm in onto.retrieve_subgraph(f"sales in {syn_alias}", A).value_matches] == ["north"]
     finally:
         await store2.close()
 

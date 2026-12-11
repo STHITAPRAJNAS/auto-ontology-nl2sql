@@ -13,6 +13,7 @@ import pyarrow as pa
 
 from ..identifiers import Defaults, engine_fqn, split_name
 from ..models import (
+    SYSTEM_PRINCIPAL,
     AuthPrincipal,
     CanonicalMetric,
     ColumnMetadata,
@@ -228,51 +229,53 @@ class PostgresRlsAdapter(DataPlatformPort):
         target = {c.lower() for c in columns} if columns else None
         conn = await self._connect()
         try:
-            col_rows = await conn.fetch(
-                """
-                SELECT column_name, data_type FROM information_schema.columns
-                WHERE table_schema = $1 AND table_name = $2 ORDER BY ordinal_position
-                """,
-                schema_name,
-                table_name,
-            )
-            total = int(await conn.fetchval(f"SELECT COUNT(*) FROM {qtbl}") or 0)
-            sketches: list[ColumnValueSketch] = []
-            for c in col_rows:
-                name, dtype = c["column_name"], c["data_type"]
-                if target and name.lower() not in target:
-                    continue
-                q = quote_ident(name)
-                is_text = any(t in dtype.lower() for t in ("char", "text"))
-                orderable = dtype.lower() not in ("json", "jsonb", "boolean", "bytea")
-                minmax = f"MIN({q})::text, MAX({q})::text" if orderable else "NULL, NULL"
-                stats = await conn.fetchrow(
-                    f"SELECT COUNT(DISTINCT {q}), COUNT(*) - COUNT({q}), {minmax} FROM {qtbl}"
+            async with conn.transaction(readonly=True):
+                await self._begin_scoped(conn, SYSTEM_PRINCIPAL)
+                col_rows = await conn.fetch(
+                    """
+                    SELECT column_name, data_type FROM information_schema.columns
+                    WHERE table_schema = $1 AND table_name = $2 ORDER BY ordinal_position
+                    """,
+                    schema_name,
+                    table_name,
                 )
-                ndv, nulls = int(stats[0] or 0), int(stats[1] or 0)
-                top: list[str] = []
-                if is_text and 0 < ndv <= 250:
-                    vals = await conn.fetch(
-                        f"SELECT {q}::text AS v FROM {qtbl} WHERE {q} IS NOT NULL "
-                        f"GROUP BY 1 ORDER BY COUNT(*) DESC LIMIT 40"
+                total = int(await conn.fetchval(f"SELECT COUNT(*) FROM {qtbl}") or 0)
+                sketches: list[ColumnValueSketch] = []
+                for c in col_rows:
+                    name, dtype = c["column_name"], c["data_type"]
+                    if target and name.lower() not in target:
+                        continue
+                    q = quote_ident(name)
+                    is_text = any(t in dtype.lower() for t in ("char", "text"))
+                    orderable = dtype.lower() not in ("json", "jsonb", "boolean", "bytea")
+                    minmax = f"MIN({q})::text, MAX({q})::text" if orderable else "NULL, NULL"
+                    stats = await conn.fetchrow(
+                        f"SELECT COUNT(DISTINCT {q}), COUNT(*) - COUNT({q}), {minmax} FROM {qtbl}"
                     )
-                    top = [v["v"] for v in vals]
-                sketches.append(
-                    ColumnValueSketch(
-                        asset_fqn=asset_fqn,
-                        column_name=name,
-                        approx_distinct=ndv,
-                        total_rows=total,
-                        null_ratio=(nulls / total) if total else 0.0,
-                        top_values=top,
-                        min_value=stats[2],
-                        max_value=stats[3],
-                        is_unique_key_candidate=(
-                            total >= self._min_rows_for_unique and ndv == total and nulls == 0
-                        ),
+                    ndv, nulls = int(stats[0] or 0), int(stats[1] or 0)
+                    top: list[str] = []
+                    if is_text and 0 < ndv <= 250:
+                        vals = await conn.fetch(
+                            f"SELECT {q}::text AS v FROM {qtbl} WHERE {q} IS NOT NULL "
+                            f"GROUP BY 1 ORDER BY COUNT(*) DESC LIMIT 40"
+                        )
+                        top = [v["v"] for v in vals]
+                    sketches.append(
+                        ColumnValueSketch(
+                            asset_fqn=asset_fqn,
+                            column_name=name,
+                            approx_distinct=ndv,
+                            total_rows=total,
+                            null_ratio=(nulls / total) if total else 0.0,
+                            top_values=top,
+                            min_value=stats[2],
+                            max_value=stats[3],
+                            is_unique_key_candidate=(
+                                total >= self._min_rows_for_unique and ndv == total and nulls == 0
+                            ),
+                        )
                     )
-                )
-            return sketches
+                return sketches
         finally:
             await conn.close()
 

@@ -692,3 +692,59 @@ async def test_duckdb_constructor_overrides_reach_the_metadata() -> None:
     meta = {m.asset_fqn: m for m in await d.harvest_catalog_metadata()}
     cols = {c.name: c for c in meta["sales.orders"].columns}
     assert cols["id"].is_primary_key and cols["cust"].foreign_key_target == "customers.id"
+
+
+def test_did_you_mean_filters_visibility_before_last_part_fallback() -> None:
+    # N12: querying ungranted existing `b.orders` and nonexistent `z.orders` under grant `("a",)`
+    # both fail the raw-name RBAC check and must return the exact same `Did you mean a.orders?`
+    # repair hint without leaking whether `b.orders` exists.
+    onto = EnterpriseOntologyGraph()
+    onto.upsert_asset(PhysicalAssetNode(asset_fqn="a.orders", provider_id="pg"))
+    onto.upsert_asset(PhysicalAssetNode(asset_fqn="b.orders", provider_id="pg"))
+    p = AuthPrincipal(user_id="u", tenant_id="t", allowed_catalogs=("a",))
+    linter = DeterministicSqlAstLinter(onto)
+    ungranted_issues = linter.lint("SELECT * FROM b.orders", p, dialect="postgres")
+    missing_issues = linter.lint("SELECT * FROM z.orders", p, dialect="postgres")
+    ungranted_hints = [i.repair_hint for i in ungranted_issues if i.code == "RBAC_ACCESS_DENIED"]
+    missing_hints = [i.repair_hint for i in missing_issues if i.code == "RBAC_ACCESS_DENIED"]
+    assert len(ungranted_hints) == 1 and ungranted_hints == missing_hints
+    assert "Did you mean a.orders?" in ungranted_hints[0]
+    assert "Did you mean b.orders" not in repr(ungranted_issues)
+
+
+@pg_only
+async def test_real_postgres_profile_columns_profiles_force_rls_under_system_principal() -> None:
+    import asyncpg
+
+    sch = f"rls_prof_{RUN}"
+    c = await asyncpg.connect(ADMIN)
+    try:
+        await c.execute(
+            f"CREATE SCHEMA {sch};"
+            f"CREATE TABLE {sch}.orders (id INT PRIMARY KEY, tenant_id TEXT, region_code TEXT);"
+            f"INSERT INTO {sch}.orders VALUES (1, 'acme', 'EU_DACH'), (2, 'beta', 'NA_WEST');"
+            f"ALTER TABLE {sch}.orders ENABLE ROW LEVEL SECURITY;"
+            f"ALTER TABLE {sch}.orders FORCE ROW LEVEL SECURITY;"
+            f"CREATE POLICY p ON {sch}.orders FOR SELECT TO nl2sql_reader "
+            f"USING (current_setting('app.user_id', true) = 'system' "
+            f"OR tenant_id = current_setting('app.tenant_id', true));"
+            f"GRANT USAGE ON SCHEMA {sch} TO nl2sql_reader;"
+            f"GRANT SELECT ON ALL TABLES IN SCHEMA {sch} TO nl2sql_reader;"
+        )
+        pg = PostgresRlsAdapter(provider_id="pg", dsn=READER, schemas=(sch,))
+        ops = await _ops(pg)
+        unfiltered = AuthPrincipal(user_id="alice", tenant_id="acme", allowed_catalogs=(sch,))
+        filtered = AuthPrincipal(
+            user_id="eve",
+            tenant_id="beta",
+            allowed_catalogs=(sch,),
+            row_filter_attributes={"tenant_id": "beta"},
+        )
+        sub_ok = ops.ontology.retrieve_subgraph("orders in EU_DACH", unfiltered)
+        assert [vm.canonical_value for vm in sub_ok.value_matches] == ["EU_DACH"]
+        sub_rls = ops.ontology.retrieve_subgraph("orders in EU_DACH", filtered)
+        assert sub_rls.value_matches == []
+        assert all(sk.top_values == [] for sk in sub_rls.column_sketches.values())
+    finally:
+        await c.execute(f"DROP SCHEMA IF EXISTS {sch} CASCADE")
+        await c.close()

@@ -12,7 +12,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import os
-from pathlib import Path
 
 from .adapters import DuckDBAdapter, ProviderRegistry
 from .adapters.postgres_adapter import PostgresRlsAdapter
@@ -27,10 +26,10 @@ from .ontology import AutoOntologyInducer
 def _load_env() -> None:
     from dotenv import load_dotenv
 
+    from .agents.model_router import load_anthropic_key_file
+
     load_dotenv(override=False)
-    keyfile = os.environ.get("ANTHROPIC_KEY_FILE")
-    if not os.environ.get("ANTHROPIC_API_KEY") and keyfile and Path(keyfile).is_file():
-        os.environ["ANTHROPIC_API_KEY"] = Path(keyfile).read_text(encoding="utf-8").strip()
+    load_anthropic_key_file()
 
 
 def _resolve_postgres_schemas(dsn: str, explicit_schemas: list[str]) -> tuple[str, ...]:

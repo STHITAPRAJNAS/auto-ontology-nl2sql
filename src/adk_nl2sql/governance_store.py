@@ -98,3 +98,9 @@ def apply_rows(engine: EnterpriseNL2SQLAgentEngine, rows: list[tuple[str, str, s
             engine.tenant_instructions[tenant] = list(body)
         elif kind == "benchmark":
             engine.tenant_benchmarks.setdefault(tenant, {})[item_id] = body
+        elif kind == "synonym":
+            fqn = body.get("asset_fqn", "")
+            if asset_key(fqn) not in known:
+                log.warning("governance restore: synonym %r skipped, table not in catalog: %s", item_id, fqn)
+            else:
+                onto.add_value_synonym(body["alias"], fqn, body["column"], body["value"])

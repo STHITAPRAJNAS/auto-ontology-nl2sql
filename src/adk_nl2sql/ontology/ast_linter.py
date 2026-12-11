@@ -738,8 +738,11 @@ class DeterministicSqlAstLinter:
         quotes ignored (else by its last part: `staging.orders` for a stored `orders`); None when
         there is not exactly one."""
         parts = table_parts(tbl)
-        near = [a.asset_fqn for a in index.loose(parts) or index.loose(parts[-1:])
-                if self._ontology.visible(principal, [a.asset_fqn])]
+        near = [
+            a.asset_fqn for a in index.loose(parts) if self._ontology.visible(principal, [a.asset_fqn])
+        ] or [
+            a.asset_fqn for a in index.loose(parts[-1:]) if self._ontology.visible(principal, [a.asset_fqn])
+        ]
         return (f"Did you mean {near[0]}? Write it as listed: a quoted part matches its exact case, an "
                 "unquoted one folds." if len(near) == 1 else None)
 

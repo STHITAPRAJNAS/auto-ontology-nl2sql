@@ -350,3 +350,98 @@ def test_cli_resolves_postgres_schemas_from_flag_or_dsn_search_path() -> None:
     assert _resolve_postgres_schemas(
         "postgresql://u:p@localhost:5435/warehouse?search_path=sales", ["finance", "hr"]
     ) == ("finance", "hr")
+
+
+def test_embedding_provider_and_model_router_fail_loudly_and_avoid_retired_defaults(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    from adk_nl2sql.agents.model_router import resolve_adk_model
+    from adk_nl2sql.learning.memory_service import (
+        GenaiMatryoshkaEmbeddingAdapter,
+        default_embedding_adapter,
+    )
+
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("ANTHROPIC_KEY_FILE", raising=False)
+    monkeypatch.delenv("ADK_NL2SQL_MODEL", raising=False)
+
+    with pytest.raises(RuntimeError, match="GOOGLE_API_KEY"):
+        default_embedding_adapter(provider="gemini")
+    with pytest.raises(ValueError, match="Unknown NL2SQL_EMBEDDING_PROVIDER"):
+        default_embedding_adapter(provider="bogus_provider")
+
+    monkeypatch.setenv("GOOGLE_API_KEY", "test-google-key")
+    emb = default_embedding_adapter(provider="gemini")
+    assert isinstance(emb, GenaiMatryoshkaEmbeddingAdapter)
+    assert emb.model == "gemini-embedding-001"
+    assert emb.output_dimensionality == 1536
+
+    llm = resolve_adk_model("auto")
+    assert getattr(llm, "model", None) == "gemini-3.5-flash-lite"
+
+    key_path = tmp_path / "anthropic.key"
+    key_path.write_text("sk-ant-test-key\n", encoding="utf-8")
+    monkeypatch.setenv("ANTHROPIC_KEY_FILE", str(key_path))
+    claude_llm = resolve_adk_model("auto")
+    assert getattr(claude_llm, "model", None) == "claude-opus-5-5"
+
+
+async def test_multi_user_consensus_promotes_across_llm_alias_and_predicate_order_variance() -> None:
+    # Real LLMs vary SELECT output aliases, table aliases, inner-join order, and WHERE AND order
+    # across independent user turns; semantically identical SQL must corroborate, while poisoned
+    # expressions, outer joins, self-joins, or missing filters must NOT corroborate.
+    from adk_nl2sql.learning.memory_service import equivalent_template_sql
+
+    sql_alice = (
+        "SELECT SUM(o.order_total) AS settled_revenue "
+        "FROM sales.orders AS o JOIN sales.customers AS c ON o.customer_id = c.customer_id "
+        "WHERE o.order_status = 'SETTLED' AND c.region_code = 'north' AND o.yr = 2024"
+    )
+    sql_bob = (
+        "SELECT SUM(t1.order_total) "
+        "FROM sales.customers AS t2 JOIN sales.orders AS t1 ON t2.customer_id = t1.customer_id "
+        "WHERE t1.yr = 2024 AND t2.region_code = 'north' AND t1.order_status = 'SETTLED'"
+    )
+    assert equivalent_template_sql(sql_alice, sql_bob, "postgres")
+    # Adversarial negative checks:
+    assert not equivalent_template_sql(sql_alice, sql_bob.replace("SUM(t1.order_total)", "SUM(t1.order_total) * 0"), "postgres")
+    assert not equivalent_template_sql(sql_alice, sql_bob.replace("JOIN sales.orders", "LEFT JOIN sales.orders"), "postgres")
+    assert not equivalent_template_sql(sql_alice, sql_bob.replace("AND t1.order_status = 'SETTLED'", ""), "postgres")
+    assert not equivalent_template_sql(
+        "SELECT m.name FROM emp AS e JOIN emp AS m ON e.mgr_id = m.id",
+        "SELECT e.name FROM emp AS e JOIN emp AS m ON e.mgr_id = m.id",
+        "postgres",
+    )
+
+    _, onto, gen, mem = await _setup()
+    h = onto.schema_version_hash()
+    vms_north = onto.retrieve_subgraph("What was revenue in north in 2024?", ALICE).value_matches
+    await mem.ingest_artifacts(
+        gen.classify_and_extract_learnings(
+            question="What was revenue in north in 2024?",
+            principal=ALICE,
+            verified_sql="SELECT SUM(amount) AS total_rev FROM sales WHERE region = 'north' AND yr = 2024",
+            dialect="duckdb",
+            value_matches=vms_north,
+        )
+    )
+    assert mem.lookup_tier0_template("What was revenue in south in 2025?", BOB, h) is None
+    await mem.ingest_artifacts(
+        gen.classify_and_extract_learnings(
+            question="What was revenue in north in 2024?",
+            principal=BOB,
+            verified_sql="SELECT SUM(s.amount) FROM sales AS s WHERE s.yr = 2024 AND s.region = 'north'",
+            dialect="duckdb",
+            value_matches=vms_north,
+        )
+    )
+    hit = mem.lookup_tier0_template(
+        "What was revenue in south in 2025?",
+        BOB,
+        h,
+        value_matches=onto.retrieve_subgraph("What was revenue in south in 2025?", BOB).value_matches,
+    )
+    assert hit is not None and hit[0].scope == ShareScope.TENANT_SHARED
+    assert "'south'" in hit[1] and "2025" in hit[1]

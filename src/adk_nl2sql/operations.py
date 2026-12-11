@@ -224,6 +224,13 @@ class NL2SQLOperations:
         if tbl.num_rows == 0:
             raise OperationError(f"value '{value}' does not occur in {a.asset_fqn}.{col}")
         self.ontology.add_value_synonym(alias, a.asset_fqn, col, value)
+        syn_id = f"{alias.strip().lower()}|{asset_key(a.asset_fqn)}.{col.lower()}"
+        await self._save(
+            "*",
+            "synonym",
+            syn_id,
+            {"alias": alias, "asset_fqn": a.asset_fqn, "column": col, "value": value},
+        )
         return {"alias": alias, "maps_to": f"{a.asset_fqn}.{col} = '{value}'"}
 
     async def refresh_ontology(self, principal: AuthPrincipal) -> dict[str, Any]:
