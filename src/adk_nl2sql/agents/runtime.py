@@ -36,7 +36,12 @@ from ..models import (
     ShareScope,
     ValueAliasMatch,
 )
-from ..ontology.ast_linter import AccessRefusal, DeterministicSqlAstLinter, physical_tables
+from ..ontology.ast_linter import (
+    AccessRefusal,
+    DeterministicSqlAstLinter,
+    parse_statements,
+    physical_tables,
+)
 from ..ontology.graph import EnterpriseOntologyGraph
 from ..security import get_current_principal, principal_context
 from .model_router import resolve_adk_model
@@ -354,8 +359,13 @@ class EnterpriseNL2SQLAgentEngine:
                 )
             except Exception as exc:
                 return {"status": "EXECUTION_ERROR", "error": str(exc)[:500]}
-            return {"status": "OK", "columns": list(tbl.column_names), "rows": json_safe_rows(tbl),
-                    "truncated": is_truncated(tbl)}
+            return {
+                "status": "OK",
+                "columns": list(tbl.column_names),
+                "rows": json_safe_rows(tbl),
+                "truncated": is_truncated(tbl),
+                "note": "Exploration preview only (not returned to the user). You MUST still call execute_verified_sql(sql=...) with the final query.",
+            }
 
         async def abstain_unanswerable(
             missing_concepts: list[str], reason: str, tool_context: ToolContext
@@ -543,7 +553,7 @@ class EnterpriseNL2SQLAgentEngine:
             # Verified!
             total_attempts = max(iteration, 1 + len(ctx.state.get("failed_sql_attempts") or []))
             ctx.state["verified_execution"] = {**last_exec, "iterations_used": total_attempts}
-            ctx.state["verified_canonical_ast"] = sqlglot.transpile(sql_executed, read=dialect)[0]
+            ctx.state["verified_canonical_ast"] = parse_statements(sql_executed, dialect)[0].sql()
             yield Event(
                 author="semantic_execution_critic",
                 actions=EventActions(route="verified"),

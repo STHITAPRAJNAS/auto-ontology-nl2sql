@@ -72,23 +72,34 @@ async def main() -> None:
         a.select_model = discover_cheapest_gemini_model(a.select_model)  # loads .env + key file
         client = anthropic_client()
 
-    data = json.loads(Path(a.bird_json).read_text(encoding="utf-8"))
+    raw_txt = Path(a.bird_json).read_text(encoding="utf-8")
+    data = (
+        [json.loads(line) for line in raw_txt.splitlines() if line.strip()]
+        if a.bird_json.endswith(".jsonl")
+        else json.loads(raw_txt)
+    )
     gold = {q.get("question_id", i): q for i, q in enumerate(data)}
     runs = []
     for spec in a.runs:
         path, _, engine = spec.rpartition(":") if spec.endswith((":duckdb", ":sqlite")) else (spec, "", "sqlite")
-        items = {json.loads(x)["question_id"]: json.loads(x) for x in open(path, encoding="utf-8") if x.strip()}
+        items = {
+            row.get("question_id", row.get("i", idx)): row
+            for idx, line in enumerate(open(path, encoding="utf-8"))
+            if line.strip() and (row := json.loads(line))
+        }
         runs.append((Path(path).parent.name + "/" + Path(path).stem, engine, items))
-    ids = sorted(set.intersection(set(gold), *(set(r[2]) for r in runs)))
+    ids = sorted(set.intersection(set(gold), *(set(r[2]) for r in runs)), key=str)
 
     ducks: dict[str, DuckDBAdapter] = {}
     stats = Counter()
     out = open(a.out, "w", encoding="utf-8") if a.out else None
     for n, qid in enumerate(ids):
         g = gold[qid]
-        db = str(Path(a.db_root) / g["db_id"] / f"{g['db_id']}.sqlite")
+        cand_db = Path(a.db_root) / g["db_id"] / f"{g['db_id']}.sqlite"
+        db = str(cand_db if cand_db.exists() else Path(a.db_root) / f"{g['db_id']}.sqlite")
+        gold_sql = g.get("SQL") or g.get("query") or ""
         try:
-            gold_rows, _ = BirdBenchmarkHarness._sqlite_execute(db, g["SQL"], repeats=1)
+            gold_rows, _ = BirdBenchmarkHarness._sqlite_execute(db, gold_sql, repeats=1)
         except Exception:
             continue
         cands = []  # (name, rows or None)

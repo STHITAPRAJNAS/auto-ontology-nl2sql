@@ -328,10 +328,60 @@ class GenaiMatryoshkaEmbeddingAdapter:
         return [v / norm for v in values] if norm > 0 else values
 
 
+class OllamaNeuralEmbeddingAdapter:
+    """Local Ollama neural embedding adapter (`/api/embed`, e.g. `nomic-embed-text`), L2-normalized
+    and zero-padded to `output_dimensionality` (preserving exact cosine similarity in pgvector)."""
+
+    def __init__(
+        self,
+        model: str = "nomic-embed-text",
+        output_dimensionality: int = EMBEDDING_DIM,
+        base_url: str | None = None,
+    ) -> None:
+        self.model = model
+        self.output_dimensionality = output_dimensionality
+        self.base_url = (
+            base_url or os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434")
+        ).rstrip("/")
+
+    async def embed(self, text: str) -> list[float]:
+        import math
+
+        import httpx
+
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            resp = await client.post(
+                f"{self.base_url}/api/embed",
+                json={
+                    "model": self.model,
+                    "input": text,
+                    "keep_alive": os.environ.get("OLLAMA_KEEP_ALIVE", "30m"),
+                },
+            )
+        if resp.status_code != 200:
+            raise RuntimeError(
+                f"Ollama /api/embed failed for model={self.model!r} "
+                f"(HTTP {resp.status_code}): {resp.text[:300]}"
+            )
+        embeddings = resp.json().get("embeddings") or []
+        if not embeddings or not embeddings[0]:
+            raise RuntimeError(f"Ollama /api/embed returned empty embedding for model={self.model!r}")
+        values = [float(v) for v in embeddings[0]]
+        if len(values) > self.output_dimensionality:
+            raise RuntimeError(
+                f"Ollama model {self.model!r} dim {len(values)} exceeds pgvector column dim {self.output_dimensionality}"
+            )
+        norm = math.sqrt(sum(v * v for v in values))
+        normed = [v / norm for v in values] if norm > 0 else values
+        if len(normed) < self.output_dimensionality:
+            normed.extend([0.0] * (self.output_dimensionality - len(normed)))
+        return normed
+
+
 def default_embedding_adapter(dim: int = EMBEDDING_DIM, provider: str | None = None) -> Any:
     """Resolve the embedding adapter for pgvector persistence.
 
-    Explicit `provider` or `NL2SQL_EMBEDDING_PROVIDER` (`gemini` | `sentence-transformers` | `hash`)
+    Explicit `provider` or `NL2SQL_EMBEDDING_PROVIDER` (`gemini` | `ollama` | `sentence-transformers` | `hash`)
     fails loudly if its dependency or API key is missing. When unset, uses local
     `sentence-transformers` if installed, else deterministic hash embeddings for offline execution.
     """
@@ -341,6 +391,11 @@ def default_embedding_adapter(dim: int = EMBEDDING_DIM, provider: str | None = N
     if chosen == "gemini":
         return GenaiMatryoshkaEmbeddingAdapter(
             model=model or "gemini-embedding-001",
+            output_dimensionality=dim,
+        )
+    if chosen == "ollama":
+        return OllamaNeuralEmbeddingAdapter(
+            model=model or "nomic-embed-text",
             output_dimensionality=dim,
         )
     if chosen in ("sentence-transformers", "sentence_transformers", "st"):
@@ -354,7 +409,7 @@ def default_embedding_adapter(dim: int = EMBEDDING_DIM, provider: str | None = N
         return ams.DeterministicHashEmbeddingAdapter(dim=dim)
     if chosen:
         raise ValueError(
-            f"Unknown {EMBEDDING_PROVIDER_ENV}={chosen!r}; expected 'gemini', 'sentence-transformers', or 'hash'."
+            f"Unknown {EMBEDDING_PROVIDER_ENV}={chosen!r}; expected 'gemini', 'ollama', 'sentence-transformers', or 'hash'."
         )
     try:
         import sentence_transformers  # type: ignore[import-not-found]  # noqa: F401

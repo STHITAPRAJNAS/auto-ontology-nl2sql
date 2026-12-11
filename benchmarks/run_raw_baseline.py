@@ -39,15 +39,27 @@ async def main() -> None:
     ap.add_argument("--db-root", required=True)
     ap.add_argument("--model", default="cheapest-gemini")
     ap.add_argument("--concurrency", type=int, default=8)
+    ap.add_argument("--limit", type=int, default=None)
     ap.add_argument("--out-jsonl", required=True)
     args = ap.parse_args()
 
     text = Path(args.items).read_text(encoding="utf-8")
     raw = [json.loads(x) for x in text.splitlines() if x.strip()] if args.items.endswith(".jsonl") else json.loads(text)
     root = Path(args.db_root)
-    raw = [e for e in raw if (root / e["db_id"] / f"{e['db_id']}.sqlite").exists()]
+    raw = [
+        e for e in raw
+        if (root / e["db_id"] / f"{e['db_id']}.sqlite").exists()
+        or (root / f"{e['db_id']}.sqlite").exists()
+    ]
+    if args.limit is not None:
+        raw = raw[: args.limit]
     model = discover_cheapest_gemini_model(None if args.model == "cheapest-gemini" else args.model)
-    if model.startswith("claude-"):
+    if model.startswith(("ollama/", "ollama:")):
+        from adk_nl2sql.agents.ollama_llm import ollama_generate_text
+
+        async def generate(prompt: str) -> str:
+            return await ollama_generate_text(model, prompt, temperature=0.0, think=False)
+    elif model.startswith("claude-"):
         from adk_nl2sql.agents.model_router import anthropic_client
 
         aclient = anthropic_client()
@@ -68,7 +80,8 @@ async def main() -> None:
     out = open(args.out_jsonl, "w", encoding="utf-8")
 
     async def one(idx: int, e: dict) -> int:
-        db = str(root / e["db_id"] / f"{e['db_id']}.sqlite")
+        cand = root / e["db_id"] / f"{e['db_id']}.sqlite"
+        db = str(cand if cand.exists() else root / f"{e['db_id']}.sqlite")
         gold_sql = e.get("SQL") or e.get("query")
         prompt = e.get("prompt")
         if not prompt:

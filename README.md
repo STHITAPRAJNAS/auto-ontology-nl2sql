@@ -288,6 +288,9 @@ adk-nl2sql serve --postgres-dsn postgresql://reader@localhost:5432/warehouse --p
 # Talk to the assistant in the terminal, or serve the operations as MCP tools over stdio
 adk-nl2sql chat --sqlite data.sqlite
 adk-nl2sql mcp --sqlite data.sqlite --roles analyst   # add data_steward for the steward tools
+
+# 100% local offline stack (Ollama LLM + Ollama nomic-embed-text pgvector + Postgres RLS; set OLLAMA_MAX_LOADED_MODELS=2)
+NL2SQL_EMBEDDING_PROVIDER=ollama adk-nl2sql serve --postgres-dsn postgresql://reader@localhost:5435/warehouse --postgres-schema sales --model ollama/qwen3:8b --api-keys-file keys.json
 ```
 
 `keys.json` maps each API key to a principal; a key with no `allowed_catalogs` sees no table:
@@ -319,6 +322,9 @@ python benchmarks/run_enterprise_benchmark.py
 # Run BIRD + 11-table Chinook benchmark with cheapest available Gemini Flash-Lite model
 # (Set GOOGLE_API_KEY in .env or ~/.secrets/gemini first)
 python benchmarks/bird_spider_harness.py --suite combined --model cheapest-gemini --protocol both --verbose-items
+
+# Run frozen-code paired BIRD Holdout + Spider 1.0 Dev + 2-User pgvector Self-Learning ablation on local Ollama
+python benchmarks/run_ollama_paired_benchmarks.py --model ollama/qwen3:8b --n-per-suite 40
 ```
 
 ---
@@ -344,6 +350,22 @@ Measured live on **`gemini-flash-lite-latest`** across 10 zero-hinted adversaria
 | **1. Raw DDL Baseline (1-Shot)** | `20.0%` | `20.0` | `33.3%` | `0.0%` | `1,173.8 ms` | `1,147.7 ms` |
 | **2. Static Ontology (`NVIDIA/auto-ontology` Equiv.)** | `10.0%` | `10.0` | `16.7%` | `0.0%` | `1,241.8 ms` | `1,200.6 ms` |
 | **3. Full ADK 2.15 + Auto-Ontology + `CompositeMemoryService`** | **`90.0%`** | **`90.0`** | **`83.3%`** | **`100.0%`** | **`704.2 ms`** | **`26.8 ms`** *(3 Tier-0 hits)* |
+
+### Frozen-Code Local Ollama Paired Ablation (`benchmarks/run_ollama_paired_benchmarks.py`, RTX 3080 10 GB, \$0 Cloud API)
+
+Measured 100% locally (`GOOGLE_API_KEY` and `ANTHROPIC_*` disabled; `nomic-embed-text` 1536-d `pgvector` embeddings; code SHA-256 frozen pre-run) on unmodified official **`BIRD Dev Holdout`** (`N = 40` uniform stride across all 11 holdout DBs), unmodified official **`Spider 1.0 Dev`** (`N = 40` uniform stride across all 20 DBs), and **2-user (`alice` + `bob`) `pgvector` Self-Learning** (`N = 16`, BIRD-Dirty + 11-table `Chinook`):
+
+| Model / Arm (Frozen Code, Official SQLite Reference Evaluator) | `BIRD Dev Holdout` `EX` (95% Wilson CI) | Paired Wins / Losses vs Plain (McNemar $p$) | `Spider 1.0 Dev` `EX` (95% Wilson CI) | 2-User Self-Learning (`Wave 1 -> Wave 2`) |
+| :--- | :---: | :---: | :---: | :---: |
+| **`ollama/qwen3:8b` — Plain 1-Shot DDL+Evidence** | `35.0%` (`22.1–50.5%`) | — | `67.5%` (`52.0–79.9%`) | `56.25%` *(1-shot)* |
+| **`ollama/qwen3:8b` — Auto-Ontology + AST Linter Agent (Pass 1)** | `47.5%` (`32.9–62.5%`) | **`7`W / `2`L** ($p = 0.180$) | `70.0%` (`54.6–81.9%`) | **`75.0%`** (`66.7% -> 80.0%`) |
+| **`ollama/qwen3:8b` — Auto-Ontology Agent + `K=3` Execution Vote** | **`50.0%`** (`35.2–64.8%`) *(Pass@3 `57.5%`)* | **`8`W / `2`L** ($p = 0.109$) | **`72.5%`** (`57.2–83.9%`) | — |
+| **`ollama/qwen2.5-coder:7b` — Plain 1-Shot DDL+Evidence** | **`52.5%`** (`37.5–67.1%`) | — | **`77.5%`** (`62.5–87.7%`, `523 ms`) | `56.25%` *(1-shot)* |
+| **`ollama/qwen2.5-coder:7b` — Multi-Tool Agent (`K=3` Vote)** *(Loss: non-native tool template)* | `40.0%` (`26.3–55.4%`) *(Pass 1 `30.0%`)* | `3`W / `8`L ($p = 0.227$; Pass 1 `3`W/`12`L $p = 0.035$) | `70.0%` (`54.6–81.9%`) | **`75.0%`** (`66.7% -> 80.0%`) |
+| **Local Cross-Model Execution Vote (`qwen3:8b` Agent + `qwen2.5-coder:7b`)** | **`52.5%`** *(Oracle Pass@3 **`65.0%`**)* | **`9`W / `2`L** vs `qwen3` Plain ($p = 0.065$) | **`75.0%`** *(Oracle Pass@3 **`80.0%`**)* | — |
+| *Reference: Cloud `claude-haiku-5-5` Plain 1-Shot (same 40 BIRD items)* | `62.5%` (`47.0–75.8%`) | Cross-Model Vote: `3`W / `7`L ($p = 0.344$) | — | — |
+
+**Key takeaway**: Tool-trained `qwen3:8b` gains **`+15.0` pts on BIRD** (`35.0% -> 50.0%`) and **`+5.0` pts on Spider** (`67.5% -> 72.5%`) from multi-tool schema exploration and AST guardrail self-repair, whereas non-tool-trained `qwen2.5-coder:7b` is much stronger at pure 1-shot SQL (`52.5%` BIRD, `77.5%` Spider) and loses accuracy inside multi-turn tool calls (`-12.5` pts Vote@3). Combining both local models via execution voting reaches **`65.0%` Pass@3 on BIRD** (`80.0%` on Spider), and 2-user `pgvector` self-learning lifts both models from `56.25%` plain 1-shot to **`80.0%` Wave-2 stream accuracy** at \$0 API cost.
 
 ---
 

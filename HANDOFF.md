@@ -1,24 +1,23 @@
 # Session Handoff — `adk-auto-ontology-nl2sql`
 
-1. **Last Updated**: 2026-12-10 23:27 EST (`Windows`)
+1. **Last Updated**: 2026-12-11 18:32 EST (`Windows`)
 2. **Current Goal & Status**:
-   - All realistic local real-setup E2E tests, unconstrained latest-dependency checks (`sqlglot 30.40.0`, `duckdb 2.0.1`, `google-adk 2.16.1`), and isolated Linux Docker Compose tests (`820 / 820` passing tests across 27 suites, `ruff` 0 errors) verified and pushed to `main` (`https://github.com/STHITAPRAJNAS/auto-ontology-nl2sql`).
-   - **Real-Setup Fixes & Verifications Completed**:
-     - **Real 1536-d Neural Embeddings in `pgvector`**: Added `GenaiMatryoshkaEmbeddingAdapter` (`NL2SQL_EMBEDDING_PROVIDER=gemini` / `gemini-embedding-001` with normalized 1536-d Matryoshka vectors and loud failure on missing credentials/unknown provider) in `src/adk_nl2sql/learning/memory_service.py`; verified rank-1 zero-word-overlap paraphrase retrieval in Docker `pgvector:pg16`.
-     - **Multi-User Consensus Across Real LLM SQL Variance**: Added AST-scoped `equivalent_template_sql` (`_canonical_template_fingerprint`) in `src/adk_nl2sql/learning/memory_service.py` so independent LLM runs from distinct users corroborate `TENANT_CANDIDATE -> TENANT_SHARED` despite output-alias, single-scope table-alias, inner-join order, and commutative `=` / `AND` predicate ordering differences (without weakening anti-poisoning checks).
-     - **`FORCE ROW LEVEL SECURITY` Profiling & Durable Steward Synonyms**: Updated `PostgresRlsAdapter.profile_columns` (`src/adk_nl2sql/adapters/postgres_adapter.py`) to run in a `READ ONLY` transaction under `SYSTEM_PRINCIPAL` (`app.user_id = 'system'`) while keeping values hidden from row-filtered callers, and persisted steward `add_value_synonym` through `GovernanceStore` (`src/adk_nl2sql/governance_store.py`, `src/adk_nl2sql/operations.py`) across restarts and ontology refreshes.
-     - **Model Router & `N12` Hardening**: Updated `src/adk_nl2sql/agents/model_router.py` (`gemini-3.5-flash-lite` default replacing retired `gemini-2.5-flash` 404, plus `ANTHROPIC_KEY_FILE` `~` expansion in SDK & CLI) and closed the `N12` `_did_you_mean` visibility-before-fallback existence oracle in `src/adk_nl2sql/ontology/ast_linter.py`.
-     - **Live 4-Stage Real-Setup E2E Verification (`0` mocks)**: Verified (1) 1536-d `gemini-embedding-001` `pgvector` retrieval, (2) stdio `adk-nl2sql mcp` OS subprocess + `mcp.ClientSession` driven by live `gemini-3.5-flash-lite` + steward role denial, (3) two-process `adk-nl2sql serve` hard restart with `DatabaseSessionService` (`postgresql+asyncpg://...`) preserving `/v1/agent/chat` history, and (4) 2-user `Protocol B` self-learning (`~1,955 ms` cold LLM -> `~94 ms` warm `tier0_template_cache`, `0` LLM calls) + `NOBYPASSRLS` cross-tenant isolation.
+   - Native 100% local Ollama stack (`--model ollama/<model>` + `NL2SQL_EMBEDDING_PROVIDER=ollama` `nomic-embed-text` 1536-d `pgvector` embeddings), zero-cloud E2E verification, frozen-code paired public benchmarks (`BIRD Dev Holdout` + `Spider 1.0 Dev` + 2-user `pgvector` Self-Learning across `qwen3:8b` and `qwen2.5-coder:7b`), and isolated Linux Docker Compose tests (`827 / 827` passing tests across 28 suites, `ruff` 0 errors) verified and pushed to `main` (`https://github.com/STHITAPRAJNAS/auto-ontology-nl2sql`).
+   - **New Capabilities, Bug Fixes & Empirical Benchmarks**:
+     - **Native Ollama ADK Adapter & Neural `pgvector` Embedder**: Added `OllamaAdkLlm` (`src/adk_nl2sql/agents/ollama_llm.py`, routed via `ollama/<model>` in `src/adk_nl2sql/agents/model_router.py`) supporting native `tool_calls` (`qwen3:8b`), inline JSON / `<tool_call>` / fenced SQL extraction (`qwen2.5-coder:7b`), `<tool_response>` stop sequences, `keep_alive` VRAM pinning, and configurable `OLLAMA_THINK`, plus `OllamaNeuralEmbeddingAdapter` (`NL2SQL_EMBEDDING_PROVIDER=ollama`, L2-normalized + cosine-preserving zero-padded `nomic-embed-text` -> `vector(1536)` in `src/adk_nl2sql/learning/memory_service.py`).
+     - **Backtick Canonicalization Fix in Critic**: Fixed `semantic_execution_critic` (`src/adk_nl2sql/agents/runtime.py`) to canonicalize verified SQL via `parse_statements(sql_executed, dialect)[0].sql()` instead of bare `sqlglot.transpile`, preventing crashes when models emit SQLite backticks (`` `First Date` ``) on DuckDB/Postgres dialects, and added an exploration-preview reminder note to `explore_data`.
+     - **100% Local Zero-Cloud E2E Verification**: With all `GOOGLE_API_KEY` and `ANTHROPIC_*` env vars stripped, verified `nomic-embed-text` `pgvector` rank-1 zero-word-overlap retrieval, 2-user `ollama/qwen3:8b` consensus -> `tier0_template_cache` (`~9,640 ms` cold -> `37.96–42.46 ms` warm, `~240x` speedup, `0` LLM calls) + Postgres `FORCE ROW LEVEL SECURITY` isolation, and two-process `adk-nl2sql serve` `/v1/agent/chat` `DatabaseSessionService` restart.
+     - **Frozen-Code Paired Public Benchmarks (RTX 3080 10 GB, `benchmarks/run_ollama_paired_benchmarks.py`)**:
+       - `ollama/qwen3:8b`: `BIRD Dev Holdout` (`N=40`, 11 DBs) improved **`35.0%` Plain -> `47.5%` Pass 1 -> `50.0%` `K=3` Vote** (`8`W/`2`L, Pass@3 `57.5%`); `Spider 1.0 Dev` (`N=40`, 20 DBs) improved **`67.5%` -> `70.0%` -> `72.5%` `K=3` Vote** (`98.75%` subgraph recall).
+       - `ollama/qwen2.5-coder:7b`: Stronger on pure 1-shot SQL (**`52.5%`** BIRD, **`77.5%`** Spider in `523 ms`), weaker inside multi-turn tool orchestration (`40.0%` BIRD Vote@3, `3`W/`8`L; `70.0%` Spider Vote@3).
+       - Cross-Model Local Execution Vote (`qwen3:8b` + `qwen2.5-coder:7b`): **`52.5%` BIRD Vote@3** (**`65.0%` Pass@3**, vs Cloud `claude-haiku-5-5` `62.5%`: `3`W/`7`L, McNemar $p=0.344$) and **`75.0%` Spider Vote@3** (**`80.0%` Pass@3**).
+       - 2-User `pgvector` Self-Learning (`N=16`, BIRD-Dirty + Chinook): Both local models climbed from **`56.25%` Plain 1-shot -> `75.0%` overall (`66.67%` Wave-1 cold -> `80.0%` Wave-2 warm)** with zero quota errors.
 3. **Recent Changes**:
+   - `adk-auto-ontology-nl2sql/src/adk_nl2sql/agents/ollama_llm.py`, `src/adk_nl2sql/agents/model_router.py`, `src/adk_nl2sql/agents/runtime.py`
    - `adk-auto-ontology-nl2sql/src/adk_nl2sql/learning/memory_service.py`
-   - `adk-auto-ontology-nl2sql/src/adk_nl2sql/adapters/postgres_adapter.py`
-   - `adk-auto-ontology-nl2sql/src/adk_nl2sql/governance_store.py`
-   - `adk-auto-ontology-nl2sql/src/adk_nl2sql/operations.py`
-   - `adk-auto-ontology-nl2sql/src/adk_nl2sql/agents/model_router.py`
-   - `adk-auto-ontology-nl2sql/src/adk_nl2sql/cli.py`
-   - `adk-auto-ontology-nl2sql/src/adk_nl2sql/ontology/ast_linter.py`
+   - `adk-auto-ontology-nl2sql/benchmarks/run_ollama_paired_benchmarks.py`, `benchmarks/run_raw_baseline.py`, `benchmarks/simulate_vote.py`
+   - `adk-auto-ontology-nl2sql/tests/test_ollama_integration.py`, `tests/test_learning_fixes.py`
    - `adk-auto-ontology-nl2sql/README.md`
-   - `adk-auto-ontology-nl2sql/tests/test_learning_fixes.py`, `tests/test_identifiers.py`, `tests/test_governance_postgres_integration.py`
 4. **Next Steps / Blockers**:
-   - External cloud credentials required for live remote Databricks Unity Catalog and Snowflake SQL REST v2 verification (plus implementing live Snowflake REST lineage/column profiling).
-   - Align `OsiSemanticInterchangeAdapter` with the finalized Apache Ossie (incubating) YAML schema and benchmark 1,000+ table enterprise catalogs with a live LLM.
+   - Optional: Add a single-shot (explore-disabled) fast mode for non-tool-trained coder models (`qwen2.5-coder:7b` / `XiYanSQL-QwenCoder-7B`) so they keep their strong 1-shot SQL accuracy while still benefiting from pruned ontology context and deterministic AST linter repair.
+   - Live remote Databricks Unity Catalog and Snowflake SQL REST v2 verification when external cloud warehouse credentials are available.

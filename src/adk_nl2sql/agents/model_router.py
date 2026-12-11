@@ -30,10 +30,16 @@ def anthropic_client():
 
 def resolve_adk_model(model: str | BaseLlm | None = None) -> str | BaseLlm:
     """
-    Returns a live Gemini / Anthropic model handle when configured.
+    Returns a live Gemini / Anthropic / Ollama model handle when configured.
     """
     if isinstance(model, BaseLlm):
         return model
+    if (not model or model == "auto") and os.environ.get("ADK_NL2SQL_MODEL"):
+        model = os.environ["ADK_NL2SQL_MODEL"]
+    if model and model.startswith(("ollama/", "ollama:")):
+        from .ollama_llm import OllamaAdkLlm, strip_ollama_prefix
+
+        return OllamaAdkLlm(model=f"ollama/{strip_ollama_prefix(model)}")
     load_anthropic_key_file()
     if (not model or model == "auto") and os.environ.get("ANTHROPIC_API_KEY"):
         model = os.environ.get("ADK_NL2SQL_MODEL", "claude-opus-5-5")

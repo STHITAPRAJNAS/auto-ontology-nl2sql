@@ -445,3 +445,33 @@ async def test_multi_user_consensus_promotes_across_llm_alias_and_predicate_orde
     )
     assert hit is not None and hit[0].scope == ShareScope.TENANT_SHARED
     assert "'south'" in hit[1] and "2025" in hit[1]
+
+
+async def test_critic_handles_backtick_quoted_columns_on_duckdb_dialect() -> None:
+    # Real open-weights LLMs frequently emit SQLite/MySQL backticks (`` `First Date` ``) for
+    # columns with spaces on DuckDB/Postgres dialects; `semantic_execution_critic` must canonicalize
+    # via `parse_statements` rather than crashing `sqlglot.transpile(..., read="duckdb")`.
+    from fake_llm import OntologyAwareDeterministicLlm, make_function_call_response
+
+    from adk_nl2sql import (
+        AutoOntologyInducer,
+        DuckDBAdapter,
+        EnterpriseNL2SQLAgentEngine,
+        ProviderRegistry,
+    )
+
+    duck = DuckDBAdapter(provider_id="dk")
+    duck.execute_ddl(
+        'CREATE TABLE patient (id INT PRIMARY KEY, "First Date" VARCHAR);'
+        "INSERT INTO patient VALUES (1, '2025-01-10');"
+    )
+    reg = ProviderRegistry()
+    reg.register(duck, is_default=True)
+    onto = await AutoOntologyInducer(reg).induce()
+    llm = OntologyAwareDeterministicLlm()
+    llm.custom_policy = lambda _req, _sys, _res: make_function_call_response(
+        "execute_verified_sql", sql="SELECT `First Date` FROM patient WHERE id = 1"
+    )
+    eng = EnterpriseNL2SQLAgentEngine(registry=reg, ontology=onto, model=llm)
+    resp = await eng.ask("What is the first date for patient 1?", principal=ALICE)
+    assert resp.rows == [{"First Date": "2025-01-10"}]
