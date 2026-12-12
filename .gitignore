@@ -14,6 +14,17 @@ build/
 benchmarks/.cache/
 benchmarks/results/*
 !benchmarks/results/gemini_3way_ablation.json
+!benchmarks/results/ollama_qwen3_8b/
+benchmarks/results/ollama_qwen3_8b/*
+!benchmarks/results/ollama_qwen3_8b/summary.json
+!benchmarks/results/ollama_qwen3_8b/frozen_sha256.txt
+!benchmarks/results/ollama_qwen25_coder_7b/
+benchmarks/results/ollama_qwen25_coder_7b/*
+!benchmarks/results/ollama_qwen25_coder_7b/summary.json
+!benchmarks/results/ollama_qwen25_coder_7b/frozen_sha256.txt
+!benchmarks/results/ollama_cross_model_ensemble/
+benchmarks/results/ollama_cross_model_ensemble/*
+!benchmarks/results/ollama_cross_model_ensemble/summary.json
 .SynologyWorkingDirectory/
 SynologyDrive/
 .super-team/
